@@ -525,6 +525,7 @@ typedef struct {
     int fastcall;
     int stdcall;
     int cdecl_;
+    int frame;
 } Attrs;
 
 static Attrs g_declAttrs;
@@ -643,6 +644,8 @@ static void parseAttributes(void) {
                 setAnnot(CC_FASTCALL);
             else if (strEqQuoted(s, "CC:cdecl"))
                 setAnnot(CC_C);
+            else if (strEqQuoted(s, "FRAME"))
+                g_sink->frame = 1;
         } else if (!strcmp(t->text, "fastcall") || !strcmp(t->text, "__fastcall") ||
                    !strcmp(t->text, "__fastcall__")) {
             g_sink->fastcall = 1;
@@ -947,6 +950,7 @@ typedef struct {
     CallConv sourceCc; /* guest-facing convention */
     CallConv targetCc; /* host-facing convention */
     int variadic;
+    int frameCall; /* the single argument is a guest frame pointer loaded into EBP before the call */
     Ty *ret;
     Ty **args;
     int nargs;
@@ -1026,6 +1030,7 @@ static void addTypedef(const char *name, const Ty *ptrFn) {
     s.xname = name;
     s.sourceCc = fnTypeCc(&g_declAttrs);
     s.targetCc = g_declAttrs.annot;
+    s.frameCall = g_declAttrs.frame;
     s.variadic = ptrFn->variadic;
     s.ret = ptrFn->inner;
     s.args = ptrFn->params;
@@ -1431,6 +1436,10 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         /* Saves the enclosing activation's boundary on this stack so exit can restore it for nested calls. */
         bline(o, "\tpush dword ptr [ecx+TEB_BOUNDARY]");
         bline(o, "\tmov dword ptr [ecx+TEB_BOUNDARY], ebp");
+        /* A frame call keeps the guest sp in esi across the call (the guest preserves it), so the host's esi is saved
+         * here and popped on exit. */
+        if (f->frameCall)
+            bline(o, "\tpush esi");
     }
     bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
     bline(o, "\tmov esp, ebp");
@@ -1489,7 +1498,15 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tmov %s, [eax+%ld]", t->reg, s->stackOff);
     }
 
+    if (f->frameCall) {
+        if (f->nargs != 1 || !src.places[0].onStack)
+            fatal("frame call %s must take one stack frame argument", f->name);
+        bline(o, "\tmov esi, ebp");
+        bline(o, "\tmov ebp, dword ptr [eax+%ld]", src.places[0].stackOff);
+    }
     bline(o, "\tcall %s", callTarget);
+    if (f->frameCall)
+        bline(o, "\tmov ebp, esi");
 
     /* The hook may clobber eax, edx and ecx. ecx is reloaded from the TEB below, so only the return value
      * needs saving. */
@@ -1539,6 +1556,8 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
     if (h2g) {
         bline(o, "\tmov esp, ebp");
+        if (f->frameCall)
+            bline(o, "\tpop esi");
         bline(o, "\tpop dword ptr [ecx+TEB_BOUNDARY]");
         bline(o, "\tpop ebp");
     } else {
@@ -1595,6 +1614,8 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     char r[16];
 
     if (h2g) {
+        if (f->frameCall && (f->nargs != 1 || src.places[0].reg == NULL || strcmp(src.places[0].reg, "rsi") != 0))
+            fatal("frame call %s must take one frame argument in rsi", f->name);
         bline(o, ".code64");
         bline(o, "\tpush rbp");
         bline(o, "\tpush rbx");
@@ -1605,6 +1626,12 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
             bline(o, "\tmov qword ptr [rbx+TEB_FSBASE], r9");
         }
         bline(o, "\tmov rbp, qword ptr [rbx+TEB_SP]");
+        /* A frame call runs the guest with EBP set to the frame, so the guest sp is parked in r12 (preserved by the
+         * guest) and restored after the call. */
+        if (f->frameCall) {
+            bline(o, "\tpush r12");
+            bline(o, "\tmov r12, rbp");
+        }
         /* Saves the enclosing activation's boundary on this stack so exit can restore it for nested calls. */
         bline(o, "\tpush qword ptr [rbx+TEB_BOUNDARY]");
         bline(o, "\tmov qword ptr [rbx+TEB_BOUNDARY], rbp");
@@ -1636,9 +1663,13 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
             bline(o, "\tmov ax, word ptr [ebx+TEB_FS_SEL]");
             bline(o, "\tmov fs, ax");
         }
+        if (f->frameCall)
+            bline(o, "\tmov ebp, esi");
         bline(o, "\tcall %s", callTarget);
         bline(o, "\tmov ebx, fs:[TEB_SELF]");
         bline(o, "\tLJMP64 ebx");
+        if (f->frameCall)
+            bline(o, "\tmov rbp, r12");
         if (signExtended(f->ret))
             bline(o, "\tcdqe");
         if (!g_darwin) {
@@ -1648,6 +1679,8 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tmov rsp, qword ptr [rbx+TEB_SP]");
         bline(o, "\tmov qword ptr [rbx+TEB_SP], rbp");
         bline(o, "\tpop qword ptr [rbx+TEB_BOUNDARY]");
+        if (f->frameCall)
+            bline(o, "\tpop r12");
         bline(o, "\tpop rbx");
         bline(o, "\tpop rbp");
         bline(o, "\tret");

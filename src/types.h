@@ -33,6 +33,8 @@
 // Codegen annotation for calling convention
 #define _CC_CDECL WIBO_ANNOTATE("CC:cdecl")
 #define _CC_STDCALL WIBO_ANNOTATE("CC:stdcall")
+// Codegen annotation for a guest callback whose single argument is a frame pointer loaded into EBP before the call
+#define _CC_FRAME WIBO_ANNOTATE("FRAME")
 
 // Instructs codegen to convert between calling conventions
 #ifdef __x86_64__
