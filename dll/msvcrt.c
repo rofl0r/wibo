@@ -259,6 +259,8 @@ static void appendHost(OutBuf *o, const char *fmt, ...) {
 typedef struct {
 	va_list *host;
 	const GUEST_PTR *ms;
+	// Set for swprintf: %s reads a wide string and %S a narrow one, the reverse of printf.
+	int wideFmt;
 } ArgSource;
 
 static uint64_t nextArg(ArgSource *src) { return src->host ? va_arg(*src->host, uintptr_t) : *src->ms++; }
@@ -520,10 +522,10 @@ static void formatMs(OutBuf *o, LPCSTR fmt, ArgSource *src) {
 			emitChar(o, nextArg(src), width, left);
 			break;
 		case 's':
-			emitString(o, nextArg(src), wide, width, prec, left);
+			emitString(o, nextArg(src), src->wideFmt ? size == 4 : wide, width, prec, left);
 			break;
 		case 'S':
-			emitString(o, nextArg(src), 1, width, prec, left);
+			emitString(o, nextArg(src), src->wideFmt ? 0 : 1, width, prec, left);
 			break;
 		case 'p':
 			emitPointer(o, nextArg(src));
@@ -1170,6 +1172,41 @@ int CDECL msvcrt_vsprintf(LPSTR buf, LPCSTR format, void *ap) {
 	HOST_CONTEXT_GUARD();
 	ArgSource src = {.host = NULL, .ms = ap};
 	return formatToGuest(buf, format, &src);
+}
+
+// The format is narrowed for parsing and the narrow result is widened into the
+// guest buffer, so non-ASCII wide characters lose their high bytes.
+static int swprintfHost(LPWSTR buf, LPCWSTR format, va_list *ap) {
+	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
+	OutBuf o = {0};
+	ArgSource src = {.host = ap, .ms = NULL, .wideFmt = 1};
+	formatMs(&o, narrowFmt, &src);
+	free(narrowFmt);
+	for (size_t i = 0; i < o.len; i++) {
+		buf[i] = (unsigned char)o.data[i];
+	}
+	buf[o.len] = 0;
+	int n = (int)o.len;
+	free(o.data);
+	return n;
+}
+
+int CDECL_VARARG msvcrt_swprintf(LPWSTR buf, LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	int n = swprintfHost(buf, format, &ap);
+	va_end(ap);
+	return n;
+}
+
+int CDECL_VARARG msvcrt__swprintf(LPWSTR buf, LPCWSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	int n = swprintfHost(buf, format, &ap);
+	va_end(ap);
+	return n;
 }
 
 // scanf reads either a guest string (pos indexes it) or a host FILE. pos counts

@@ -68,6 +68,8 @@ int CDECL msvcrt__chsize(int fd, LONG size);
 LONG CDECL msvcrt__filelength(int fd);
 int CDECL_VARARG msvcrt__open(LPCSTR filename, int flags, ...);
 int CDECL_VARARG msvcrt__sopen(LPCSTR filename, int flags, int shflag, ...);
+int CDECL_VARARG msvcrt_swprintf(LPWSTR buf, LPCWSTR format, ...);
+int CDECL_VARARG msvcrt__swprintf(LPWSTR buf, LPCWSTR format, ...);
 int CDECL msvcrt__access(LPCSTR filename, int mode);
 HANDLE CDECL msvcrt__get_osfhandle(int fd);
 int CDECL msvcrt__open_osfhandle(HANDLE osfhandle, int flags);
