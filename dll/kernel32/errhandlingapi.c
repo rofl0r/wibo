@@ -776,7 +776,7 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	fprintf(stderr, "wibo: RtlUnwindEx could not unwind to frame 0x%llx\n", (unsigned long long)targetFrame);
 	_exit(1);
 }
-#else
+#elif !defined(__linux__)
 void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue) {
 	(void)targetIp;
 	(void)record;
@@ -784,6 +784,296 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	fprintf(stderr, "wibo: RtlUnwindEx is not supported on 32-bit guests; cannot unwind to 0x%llx\n",
 			(unsigned long long)targetFrame);
 	_exit(1);
+}
+#else
+// Link records from tools/gentramp.c. Each g2h call pushes one onto the host stack, and TEB.GuestCallFrame chains
+// them innermost first. A record covers the guest stack from guestSp up to boundary, the guest seam of the enclosing
+// host-to-guest call. hostSp is the host stack pointer that call left, where a landing resumes host state.
+#if defined(__x86_64__)
+typedef struct {
+	uintptr_t prev;
+	uintptr_t hostSp;
+	uintptr_t boundary;
+	uintptr_t guestSp;
+} GuestLink;
+_Static_assert(sizeof(GuestLink) == 32, "GuestLink must match the x86_64 emitThunk64 frame layout");
+#else
+typedef struct {
+	uintptr_t prev;
+	uintptr_t edi;
+	uintptr_t esi;
+	uintptr_t ebx;
+	uintptr_t boundary;
+	uintptr_t guestSp;
+} GuestLink;
+_Static_assert(sizeof(GuestLink) == 24, "GuestLink must match the i386 emitThunk32 frame layout");
+#endif
+
+// Register state applied by the landing asm below. Offsets are fixed by that asm.
+typedef struct {
+	uint32_t eip;
+	uint32_t esp;
+	uint32_t ebp;
+	uint32_t eax;
+	uint32_t ebx;
+	uint32_t esi;
+	uint32_t edi;
+	uint16_t fs;
+	uint16_t gs;
+} GuestLanding;
+_Static_assert(sizeof(GuestLanding) == 32 && offsetof(GuestLanding, fs) == 28 && offsetof(GuestLanding, gs) == 30,
+			   "GuestLanding layout is fixed by the landing asm");
+
+#if defined(__i386__)
+// Resumes guest code with the state in *landing. The selectors must already be the guest's in TEB.
+__asm__(".text\n"
+		".globl wiboLandGuest\n"
+		".type wiboLandGuest, @function\n"
+		"wiboLandGuest:\n"
+		"\tmovl 4(%esp), %ecx\n"
+		"\tmovw 28(%ecx), %fs\n"
+		"\tmovw 30(%ecx), %gs\n"
+		"\tmovl 8(%ecx), %ebp\n"
+		"\tmovl 12(%ecx), %eax\n"
+		"\tmovl 16(%ecx), %ebx\n"
+		"\tmovl 20(%ecx), %esi\n"
+		"\tmovl 24(%ecx), %edi\n"
+		"\tmovl 4(%ecx), %esp\n"
+		"\tjmp *(%ecx)\n"
+		".size wiboLandGuest, .-wiboLandGuest\n"
+		".previous\n");
+extern void wiboLandGuest(const GuestLanding *landing) __attribute__((noreturn));
+#elif defined(__x86_64__)
+// The 32-bit resume stub takes eip in r8, esp in r9, the selectors in r11 and r12, and the rest in the GPRs.
+__asm__(".text\n"
+		".globl wiboLandGuest32\n"
+		".type wiboLandGuest32, @function\n"
+		"wiboLandGuest32:\n"
+		".intel_syntax noprefix\n"
+		"\tmov r10, rdi\n"
+		"\tmov r8d, dword ptr [r10]\n"
+		"\tmov r9d, dword ptr [r10+4]\n"
+		"\tmovzx r11d, word ptr [r10+28]\n"
+		"\tmovzx r12d, word ptr [r10+30]\n"
+		"\tmov ebp, dword ptr [r10+8]\n"
+		"\tmov eax, dword ptr [r10+12]\n"
+		"\tmov ebx, dword ptr [r10+16]\n"
+		"\tmov esi, dword ptr [r10+20]\n"
+		"\tmov edi, dword ptr [r10+24]\n"
+		"\tjmp wiboResumeGuest32\n"
+		".att_syntax prefix\n"
+		".size wiboLandGuest32, .-wiboLandGuest32\n"
+		".previous\n");
+extern void wiboLandGuest32(const GuestLanding *landing) __attribute__((noreturn));
+#endif
+
+// The guest's ebx, esi and edi as the landing's link record saved them.
+__attribute__((no_stack_protector)) static void linkGuestRegs(const GuestLink *link, uint32_t *ebx, uint32_t *esi,
+															  uint32_t *edi) {
+#if defined(__x86_64__)
+	// The x86_64 g2h thunk pushes ebp, esi, edi, ebx, so guestSp+0 is ebx, +4 is edi, and +8 is esi.
+	const uint32_t *slots = (const uint32_t *)link->guestSp;
+	*ebx = slots[0];
+	*edi = slots[1];
+	*esi = slots[2];
+#else
+	*ebx = (uint32_t)link->ebx;
+	*esi = (uint32_t)link->esi;
+	*edi = (uint32_t)link->edi;
+#endif
+}
+
+// The host stack pointer the enclosing host-to-guest call left. A landing sets it so the h2g exit pops its frame.
+__attribute__((no_stack_protector)) static uintptr_t linkHostSp(const GuestLink *link) {
+#if defined(__x86_64__)
+	return link->hostSp;
+#else
+	return (uintptr_t)(link + 1);
+#endif
+}
+
+enum { kUnwindMaxFrames = 65536 };
+
+__attribute__((no_stack_protector)) static bool guestStackRange(TEB *teb, uintptr_t addr, uintptr_t len) {
+	uintptr_t lo = (uintptr_t)teb->Tib.StackLimit;
+	uintptr_t hi = (uintptr_t)teb->Tib.StackBase;
+	return addr >= lo && addr <= hi && len <= hi - addr && !(addr & 3);
+}
+
+// The exception chain must lead from TEB.ExceptionList to target, with every entry on the guest stack and each
+// entry above the one before it. Checked before any handler runs, so a corrupt chain stops the unwind up front.
+__attribute__((no_stack_protector)) static bool unwindChainValid(TEB *teb, uintptr_t target) {
+	GUEST_PTR frame = teb->Tib.ExceptionList;
+	for (int depth = 0; depth < kUnwindMaxFrames && (uintptr_t)frame != target; depth++) {
+		if (frame == (GUEST_PTR)-1 || !guestStackRange(teb, (uintptr_t)frame, sizeof(EXCEPTION_REGISTRATION))) {
+			return false;
+		}
+		GUEST_PTR next = ((const EXCEPTION_REGISTRATION *)(uintptr_t)frame)->Next;
+		if (next != (GUEST_PTR)-1 && next <= frame) {
+			return false;
+		}
+		frame = next;
+	}
+	return (uintptr_t)frame == target;
+}
+
+typedef struct {
+	const GuestLink *link;
+	uintptr_t ebp;
+} UnwindSite;
+
+// Finds the guest frame that holds target, following the frame-pointer chain from the RtlUnwindEx caller. Each guest
+// frame saves its caller's ebp at its base, so the slot readAt holds the callee's saved ebp and the caller's frame
+// spans [readAt + 8, fp). The chain crosses a host-to-guest seam where a frame's saved ebp equals the record's
+// boundary. The walk then continues in the enclosing record's guest frames, at its guestSp. Host frames are not
+// walked, so a frame built without a frame pointer ends the walk.
+__attribute__((no_stack_protector)) static bool findUnwindSite(TEB *teb, uintptr_t target, UnwindSite *site) {
+	const GuestLink *seg = teb->GuestCallFrame;
+	if (!seg) {
+		return false;
+	}
+	uintptr_t readAt = seg->guestSp + kRaiseSlotEbp;
+	for (int depth = 0; depth < kUnwindMaxFrames; depth++) {
+		if (!guestStackRange(teb, readAt, 4)) {
+			return false;
+		}
+		uintptr_t fp = *(const uint32_t *)readAt;
+		if (fp == seg->boundary) {
+			const GuestLink *prev = (const GuestLink *)seg->prev;
+			if (!prev || prev->guestSp + kRaiseSlotEbp <= readAt) {
+				return false;
+			}
+			readAt = prev->guestSp + kRaiseSlotEbp;
+			seg = prev;
+			continue;
+		}
+		if (fp <= readAt || !guestStackRange(teb, fp, 4)) {
+			return false;
+		}
+		if (target >= readAt + 8 && target < fp) {
+			site->link = seg;
+			site->ebp = fp;
+			return true;
+		}
+		readAt = fp;
+	}
+	return false;
+}
+
+static bool g_unwinding;
+
+// Runs each handler below target with EXCEPTION_UNWINDING set. The target's own handler is not called, as in Wine's
+// __regs_RtlUnwind. Any disposition other than ExceptionContinueSearch aborts the unwind.
+__attribute__((no_stack_protector)) static bool runUnwindHandlers(TEB *teb, GuestExceptionFrame *staged,
+																 uintptr_t target) {
+	GUEST_PTR frame = teb->Tib.ExceptionList;
+	while ((uintptr_t)frame != target) {
+		const EXCEPTION_REGISTRATION *registration = (const EXCEPTION_REGISTRATION *)(uintptr_t)frame;
+		GUEST_PTR next = registration->Next;
+		teb->Tib.ExceptionList = next;
+		LONG disposition = call_PEXCEPTION_ROUTINE_CDECL((PEXCEPTION_ROUTINE_CDECL)(uintptr_t)registration->Handler,
+														 staged->pointers.ExceptionRecord, frame,
+														 staged->pointers.ContextRecord, 0);
+		if (disposition != ExceptionContinueSearch) {
+			return false;
+		}
+		frame = next;
+	}
+	return true;
+}
+
+_Noreturn static void unwindFailed(const char *reason, uint64_t targetFrame) {
+	fprintf(stderr, "wibo: RtlUnwindEx to 0x%llx failed: %s\n", (unsigned long long)targetFrame, reason);
+	_exit(1);
+}
+
+// RtlUnwindEx's unwind starts at the guest frame that called it, and the target is a frame established below that
+// caller. A NULL record is valid and unwinds with a synthesized STATUS_UNWIND record. Exit unwinds (NULL target frame)
+// are not supported. Every check runs before a handler does, so a failed check leaves no handler half-run.
+//
+// The landing discards the host frames between the caller and the enclosing host-to-guest call, without running their
+// cleanup. A host lock held in that span stays held.
+void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue) {
+	TEB *teb = currentThreadTeb;
+	if (!targetFrame) {
+		fprintf(stderr, "wibo: exit unwinds (RtlUnwindEx with a NULL target frame) are not supported\n");
+		_exit(1);
+	}
+	if (g_unwinding) {
+		unwindFailed("nested RtlUnwindEx from an unwind handler is not supported", targetFrame);
+	}
+	const GuestLink *rec = teb->GuestCallFrame;
+	if (!rec || !guestStackRange(teb, rec->guestSp, kRaiseSlotEsp)) {
+		unwindFailed("RtlUnwindEx called outside of a guest call", targetFrame);
+	}
+	if (!unwindChainValid(teb, (uintptr_t)targetFrame)) {
+		unwindFailed("the target is not on the exception chain", targetFrame);
+	}
+	UnwindSite site;
+	if (!findUnwindSite(teb, (uintptr_t)targetFrame, &site)) {
+		unwindFailed("the target's guest frame is not reachable by frame pointers", targetFrame);
+	}
+
+	EXCEPTION_RECORD unwindRecord;
+	if (!record) {
+		memset(&unwindRecord, 0, sizeof(unwindRecord));
+		unwindRecord.ExceptionCode = STATUS_UNWIND;
+		record = &unwindRecord;
+	}
+	EXCEPTION_RECORD unwinding = *record;
+	unwinding.ExceptionFlags |= EXCEPTION_UNWINDING;
+
+	uintptr_t g0 = rec->guestSp;
+	CONTEXT ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+	ctx.Eip = *(const uint32_t *)(g0 + kRaiseSlotEip);
+	ctx.Esp = (uint32_t)(g0 + kRaiseSlotEsp);
+	ctx.Ebp = *(const uint32_t *)(g0 + kRaiseSlotEbp);
+	ctx.Eax = (uint32_t)returnValue;
+	linkGuestRegs(rec, &ctx.Ebx, &ctx.Esi, &ctx.Edi);
+	GuestExceptionFrame *staged = stageGuestExceptionFrame(teb, &unwinding, &ctx);
+	if (!staged) {
+		unwindFailed("no guest stack for the unwind record", targetFrame);
+	}
+
+	g_unwinding = true;
+	teb->CurrentStackPointer = staged;
+	bool unwound = runUnwindHandlers(teb, staged, (uintptr_t)targetFrame);
+	teb->CurrentStackPointer = rec->guestSp == 0 ? NULL : (void *)rec->guestSp;
+	g_unwinding = false;
+	if (!unwound) {
+		unwindFailed("a handler did not continue the search", targetFrame);
+	}
+
+	GuestLanding state;
+	memset(&state, 0, sizeof(state));
+	state.eip = (uint32_t)targetIp;
+	state.esp = (uint32_t)targetFrame;
+	state.ebp = (uint32_t)site.ebp;
+	state.eax = (uint32_t)returnValue;
+	linkGuestRegs(site.link, &state.ebx, &state.esi, &state.edi);
+	state.fs = teb->CurrentFsSelector;
+	state.gs = teb->CurrentGsSelector;
+
+	teb->GuestBoundary = (void *)site.link->boundary;
+	teb->GuestCallFrame = (void *)site.link->prev;
+	teb->CurrentStackPointer = (void *)linkHostSp(site.link);
+#if defined(__i386__)
+	// The selectors are swapped as the h2g exit expects: TEB holds the host's while guest code runs.
+	uint16_t hostFs, hostGs;
+	__asm__("mov %%fs, %0" : "=r"(hostFs));
+	__asm__("mov %%gs, %0" : "=r"(hostGs));
+	teb->CurrentFsSelector = hostFs;
+	teb->CurrentGsSelector = hostGs;
+	wiboLandGuest(&state);
+#else
+	// Setting the fs base is the last host action. Host TLS is unreachable afterwards.
+	if (syscall(SYS_arch_prctl, ARCH_SET_FS, (unsigned long)(uintptr_t)teb) != 0) {
+		_exit(1);
+	}
+	wiboLandGuest32(&state);
+#endif
 }
 #endif
 
