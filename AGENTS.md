@@ -29,6 +29,7 @@
 
 ## Testing Guidelines
 - Fixture tests live in `test/` and are compiled automatically with `i686-w64-mingw32-gcc`.
+- MS-toolchain tests live in `test/msvc/`. `test/msvc/run.sh MSVC_DIR ./wibo32 build/wibo32-x86_64/generated` builds them with the MS 6.0 CL/LIB/LINK (from decomp.me's `msvc6.0.tar.gz`) and runs them under wibo. CI job `msvc-tests` does this. Use it for behaviour MinGW output does not exercise (stdcall `__imp__Name@N` imports, MS CRT linking).
 - Keep new repros small and self-contained (`test_<feature>.c`).
 - All fixtures must self-assert; use `test_assert.h` helpers so `make test` fails on mismatched WinAPI behaviour.
 - Add new fixture names to `FIXTURE_NAMES` (or `FIXTURE_DLL_NAMES` for DLL fixtures) in the `Makefile`, then rebuild. (`make fixtures`)

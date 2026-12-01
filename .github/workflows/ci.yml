@@ -79,6 +79,35 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}/
 
+  msvc-tests:
+    name: MSVC 6.0 toolchain tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-multilib \
+            libc6-dev-i386 \
+            make
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Build wibo32
+        run: make wibo32
+
+      - name: Download MSVC 6.0 command-line tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/msvc"
+          curl -fsSL https://github.com/OmniBlade/decomp.me/releases/download/msvcwin9x/msvc6.0.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP/msvc"
+
+      - name: Build and run MSVC-linked tests
+        run: test/msvc/run.sh "$RUNNER_TEMP/msvc" ./wibo32 build/wibo32-x86_64/generated
+
   build-macos:
     name: Build macOS ${{ matrix.display }}
     runs-on: ${{ matrix.os }}
