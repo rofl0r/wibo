@@ -5,6 +5,7 @@
 - Windows API shims reside in `dll/`; source files grouped by DLL (e.g. `dll/kernel32/`).
 - Sample fixtures for exercising the loader live in `test/`.
 - Exception dispatch and unwinding (PE32 and PE32+, both hosts) are documented in `docs/unwinding.md`. Read it before changing SEH, `RtlUnwindEx`, or the thunk link records in `tools/gentramp.c`.
+- Bug fixes made during the C translation are listed in `docs/translation-fixes.md`. Add an entry there when fixing a bug outside the translation's scope.
 
 ## Build, Test, and Development Commands
 - Plain `make` builds `./wibo32` (PE32 guests) and, when `CC` targets x86_64, also `./wibo64` (PE32+ guests). `make wibo64` on a non-x86_64 `CC` is an error. Object files go under `build/<variant>-<arch>/obj`. Use `DEBUG=1` for a debug build (`-O0 -g3`). The target architecture comes from `CC` (its predefined `__x86_64__`/`__i386__` macros), never from a separate variable. On x86_64 hosts `wibo32` is a 64-bit ELF that runs PE32 guests; `CC="gcc -m32"` (multilib) or a 32-bit cross compiler builds a native 32-bit ELF instead. No `-m32` is added implicitly. `gentramp` is built with `HOSTCC` (defaults to `CC`).

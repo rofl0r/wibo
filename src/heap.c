@@ -1415,6 +1415,10 @@ static void *doAlloc(HeapInternal *internal, size_t size) {
 }
 
 static void *doRealloc(HeapInternal *internal, void *ptr, size_t newSize) {
+	// C realloc(NULL, n) is malloc(n); without this, the large path queries NULL and copies from a free region.
+	if (!ptr) {
+		return doAlloc(internal, newSize);
+	}
 	bool isInHeap = isInHeapRegion(ptr);
 	if (newSize >= LARGE_ALLOC_THRESHOLD || !isInHeap) {
 		DEBUG_LOG("heap: large realloc %zu bytes, using virtualAlloc\n", newSize);

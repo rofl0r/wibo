@@ -21,6 +21,8 @@
 
 typedef VEC(const char *) ConstStrVec;
 
+static const size_t kGuestStackTopHeadroom = 4096;
+
 char **wibo_argv;
 int wibo_argc;
 char *wibo_guestExecutablePath;
@@ -80,7 +82,9 @@ void wibo_initializeTibStackInfo(TEB *tibPtr) {
 	}
 	tibPtr->Tib.StackLimit = toGuestPtr(guestLimit);
 	tibPtr->Tib.StackBase = toGuestPtr(guestBase);
-	tibPtr->CurrentStackPointer = guestBase;
+	// Leave headroom above the initial frame: generated thunks read guest stack slots above esp,
+	// and real Windows places startup data there, so the entry frame never sits on the mapping edge.
+	tibPtr->CurrentStackPointer = (char *)guestBase - kGuestStackTopHeadroom;
 	DEBUG_LOG("initializeTibStackInfo: using guest stack base=%p limit=%p\n", (void *)(uintptr_t)tibPtr->Tib.StackBase,
 			  (void *)(uintptr_t)tibPtr->Tib.StackLimit);
 }
