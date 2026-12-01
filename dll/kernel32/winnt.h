@@ -3,6 +3,7 @@
 #include "types.h"
 #include "errhandlingapi.h"
 
+void WINAPI RtlCaptureContext(PCONTEXT ContextRecord);
 void WINAPI RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue);
 void WINAPI RtlUnwindEx(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue,
 						PCONTEXT ContextRecord, PVOID HistoryTable);

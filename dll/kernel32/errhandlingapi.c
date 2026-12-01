@@ -8,6 +8,7 @@
 #include "kernel32.h"
 #include "kernel32_trampolines.h"
 #include "types.h"
+#include "winnt.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -651,6 +652,10 @@ __asm__(".text\n"
 		"wiboResumeUnwind64:\n"
 		"\tmovq %rdi, %r10\n"
 		"\tmovq 80(%r10), %rax\n"
+		"\tmovq 88(%r10), %rcx\n"
+		"\tmovq 96(%r10), %rdx\n"
+		"\tmovq 104(%r10), %r8\n"
+		"\tmovq 112(%r10), %r9\n"
 		"\tmovq 16(%r10), %rbp\n"
 		"\tmovq 24(%r10), %rbx\n"
 		"\tmovq 32(%r10), %rsi\n"
@@ -664,22 +669,23 @@ __asm__(".text\n"
 		"\tjmp *%r11\n"
 		".size wiboResumeUnwind64, .-wiboResumeUnwind64\n"
 		".previous\n");
-void wiboResumeUnwind64(const uint64_t regs[11]) __attribute__((noreturn));
+void wiboResumeUnwind64(const uint64_t regs[15]) __attribute__((noreturn));
 
 __attribute__((noreturn)) static void resumeAtContext64(const WiboWin64Context *ctx) {
 	dropAbandonedGuestCallRecords(ctx->Rsp);
-	uint64_t regs[11] = {ctx->Rip, ctx->Rsp, ctx->Rbp, ctx->Rbx, ctx->Rsi, ctx->Rdi,
-						 ctx->R12, ctx->R13, ctx->R14, ctx->R15, ctx->Rax};
+	uint64_t regs[15] = {ctx->Rip, ctx->Rsp,  ctx->Rbp, ctx->Rbx, ctx->Rsi,  ctx->Rdi, ctx->R12, ctx->R13,
+						 ctx->R14, ctx->R15, ctx->Rax, ctx->Rcx, ctx->Rdx, ctx->R8,  ctx->R9};
 	wiboResumeUnwind64(regs);
 }
 
 // A continuable RaiseException from guest code returns normally when a handler continues without changing the
 // context. Changing it would need the RaiseException host frame discarded, so such a handler reports the exception
 // as unhandled, as the i386 path does. An unwind to a __except scope is resumed directly, which discards the
-// RaiseException frame.
+// RaiseException frame. A noncontinuable exception is still dispatched, because libgcc raises STATUS_GCC_UNWIND
+// that way to cancel an in-flight unwind and land in a cleanup frame; only a continue result is rejected.
 static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 	const GuestCallRecord *rec = currentThreadTeb->GuestCallFrame;
-	if (!rec || (record->ExceptionFlags & EXCEPTION_NONCONTINUABLE)) {
+	if (!rec) {
 		return false;
 	}
 	WiboWin64Context original;
@@ -695,7 +701,7 @@ static bool resumeRaisedException64(EXCEPTION_RECORD *record) {
 	case GuestWalkTargetReached:
 		resumeAtContext64(&walk.landing);
 	case GuestWalkContinueExecution:
-		return memcmp(&ctx, &original, sizeof(ctx)) == 0;
+		return !(record->ExceptionFlags & EXCEPTION_NONCONTINUABLE) && memcmp(&ctx, &original, sizeof(ctx)) == 0;
 	default:
 		return false;
 	}
@@ -1174,6 +1180,24 @@ void WINAPI RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD 
 	}
 #endif
 	reportUnhandledException(&record);
+}
+
+void WINAPI RtlCaptureContext(PCONTEXT ContextRecord) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RtlCaptureContext(%p)\n", (void *)(uintptr_t)ContextRecord);
+#if defined(WIBO_GUEST64)
+	// The innermost record belongs to this call, so its return address is the guest code that called us.
+	const GuestCallRecord *rec = currentThreadTeb->GuestCallFrame;
+	if (!rec) {
+		fprintf(stderr, "wibo: RtlCaptureContext called outside of a guest call\n");
+		_exit(1);
+	}
+	guestCallContext(rec, (WiboWin64Context *)(uintptr_t)ContextRecord);
+#else
+	(void)ContextRecord;
+	fprintf(stderr, "wibo: RtlCaptureContext is not supported on 32-bit guests\n");
+	_exit(1);
+#endif
 }
 
 PVOID WINAPI AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler) {

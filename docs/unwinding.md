@@ -186,13 +186,34 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
   so the walk may start from the wrong frame.
 - Exit unwinds (NULL target) are fatal. `EXCEPTION_COLLIDED_UNWIND` is not
   handled.
-- `__CxxFrameHandler3` (C++ `throw`/`catch`) is not supported.
 - `XMM` and `MXCSR` are not restored on resume.
+
+### C++ exceptions (MinGW libgcc, Win64)
+
+MinGW g++ binaries use libgcc's `__gxx_personality_seh0`, which runs on the
+SEH machinery above. `RaiseException(0x20474343)` (`STATUS_GCC_THROW`) is
+dispatched like any other exception. When a catch is found, phase 2 raises
+`STATUS_GCC_UNWIND` (0x21474343) with `NONCONTINUABLE` and four parameters
+from inside the handler. That is how libgcc cancels the in-flight unwind and
+lands in the target frame.
+
+- `resumeRaisedException64` must dispatch noncontinuable exceptions. Only a
+  `ContinueExecution` result for them is rejected. Returning early for
+  `NONCONTINUABLE` makes the nested `STATUS_GCC_UNWIND` unhandled.
+- The landing stub restores the 15 registers that libgcc sets, including
+  `rdx` (the selector) and `rax`. Volatile registers in the `ContextRecord`
+  must not be overwritten by `kernel32_unwindTo`.
+- `RtlCaptureContext` captures the callee-saved registers from the
+  `GuestCallRecord`. Volatile registers are zero.
+
+MSVC C++ EH (`__CxxFrameHandler3`, `_CxxThrowException`) uses a different
+personality and is not implemented. MinGW output does not exercise it.
 
 ## Not yet implemented
 
-- C++ exceptions. `_CxxThrowException` and `__CxxFrameHandler3` are the next
-  step. They should be tested with MinGW g++ on both guest bitnesses.
+- MSVC C++ exceptions (`_CxxThrowException`, `__CxxFrameHandler`/`3`,
+  `_except_handler3`). The MSVC 6.0 toolchain also needs `__dllonexit`,
+  `_XcptFilter` and mspdb60 before `CL.EXE` runs under wibo32.
 - Exit unwinds and collided unwinds on either guest bitness.
 
 ## Verification

@@ -71,6 +71,7 @@ MINGW32_CC ?= i686-w64-mingw32-gcc
 MINGW32_WINDRES ?= i686-w64-mingw32-windres
 MINGW64_CC ?= x86_64-w64-mingw32-gcc
 MINGW64_WINDRES ?= x86_64-w64-mingw32-windres
+MINGW64_CXX ?= x86_64-w64-mingw32-g++
 
 # wibo64 is only a candidate when CC generates x86_64 code; wibo32 is always built.
 RUNTIMES := wibo32 $(if $(filter x86_64,$(TARGET_ARCH)),wibo64)
@@ -365,7 +366,11 @@ TEST_CFLAGS_test_unwind_seh32 := -fno-omit-frame-pointer
 endif
 # x64 unwind tables are only registered by the wibo64 build.
 ifeq ($(GUEST64),1)
-FIXTURE_NAMES += test_unwind64 test_seh64 test_unwind_seh64
+FIXTURE_NAMES += test_unwind64 test_seh64 test_unwind_seh64 test_cxx_eh64
+# C++ fixture: built with the MinGW g++ driver and linked statically so libstdc++ and libgcc_eh are inside the exe.
+TEST_SRC_test_cxx_eh64 := test/test_cxx_eh64.cpp
+TEST_CC_test_cxx_eh64 := $(MINGW64_CXX)
+TEST_CFLAGS_test_cxx_eh64 := -static
 endif
 FIXTURE_DLL_NAMES := external_exports dll_attach_failure thread_notifications tls_reloc
 
@@ -386,7 +391,7 @@ $(foreach d,$(FIXTURE_DLL_NAMES),$(eval TEST_DLL_SRC_$(d) ?= test/$(d).c))
 
 define FIXTURE_EXE_RULE
 $$(TEST_BIN_DIR)/$(1).exe: $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) | $$(TEST_BIN_DIR)
-	$$(MINGW_CC) -Wall -Wextra -O2 $$(TEST_CFLAGS_$(1)) -I test -o $$@ $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) $$(TEST_LIBS_$(1))
+	$$(or $$(TEST_CC_$(1)),$$(MINGW_CC)) -Wall -Wextra -O2 $$(TEST_CFLAGS_$(1)) -I test -o $$@ $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) $$(TEST_LIBS_$(1))
 endef
 define FIXTURE_DLL_RULE
 $$(TEST_BIN_DIR)/$(1).dll: $$(TEST_DLL_SRC_$(1)) | $$(TEST_BIN_DIR)
