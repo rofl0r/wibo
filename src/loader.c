@@ -205,6 +205,15 @@ typedef struct {
 #define IMAGE_SCN_MEM_WRITE 0x80000000
 #define IMAGE_SCN_MEM_NOT_CACHED 0x04000000
 
+// MS LINK keeps the "@N" stdcall suffix in import names when the import library was built from a .def
+// "Name@N" entry; the export itself is undecorated, so strip it. Returns NULL when there is no suffix.
+static char *stripStdcallSuffix(const char *name) {
+	const char *at = strrchr(name, '@');
+	if (!at || at == name || !at[1] || strspn(at + 1, "0123456789") != strlen(at + 1))
+		return NULL;
+	return xstrndup(name, (size_t)(at - name));
+}
+
 static uintptr_t alignDown(uintptr_t value, size_t alignment) {
 	if (alignment == 0) {
 		return value;
@@ -889,8 +898,11 @@ bool Executable_resolveImports(Executable *self) {
 				// Import by name
 				PEHintNameTableEntry *hintName = Executable_fromRVA(self, (uint32_t)lookup);
 				DEBUG_LOG("  Name: %s (IAT=%p)\n", hintName->name, addressCursor);
-				void *func = module ? wibo_resolveFuncByName(module, hintName->name)
-									: wibo_resolveMissingImportByName(dllName, hintName->name);
+				char *undecorated = stripStdcallSuffix(hintName->name);
+				const char *importName = undecorated ? undecorated : hintName->name;
+				void *func = module ? wibo_resolveFuncByName(module, importName)
+									: wibo_resolveMissingImportByName(dllName, importName);
+				free(undecorated);
 				DEBUG_LOG("    -> %p\n", func);
 				writeThunk(addressCursor, self->is64Bit, (uint64_t)(uintptr_t)func);
 			}

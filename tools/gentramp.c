@@ -2349,8 +2349,17 @@ int main(int argc, char **argv) {
         // Import-library input: exports are listed by their Win32 names, data symbols tagged DATA.
         Buf defOut = {0, 0, 0};
         bprintf(&defOut, "LIBRARY %s.dll\nEXPORTS\n", dll);
-        for (size_t i = 0; i < g_nfuncs; i++)
-            bprintf(&defOut, "    %s\n", g_funcs[i].xname);
+        // MS LINK expects stdcall x86 imports under their decorated name (__imp__Name@N); the .def "Name@N" form
+        // produces that symbol while keeping the undecorated name in the import table.
+        for (size_t i = 0; i < g_nfuncs; i++) {
+            if (!g_win64 && g_funcs[i].sourceCc == CC_STDCALL) {
+                Layout l = computeLayout(g_funcs[i].args, g_funcs[i].nargs, CC_STDCALL, ARCH_X86, 0, 0);
+                bprintf(&defOut, "    %s@%ld\n", g_funcs[i].xname, l.stackSize);
+                free(l.places);
+            } else {
+                bprintf(&defOut, "    %s\n", g_funcs[i].xname);
+            }
+        }
         for (size_t i = 0; i < g_nvars; i++)
             bprintf(&defOut, "    %s DATA\n", g_vars[i].xname);
         // C++ mangled names cannot be C identifiers, so they are aliased here; msvcrtResolveByName maps them at runtime.
