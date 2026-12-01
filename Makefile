@@ -359,7 +359,9 @@ FIXTURE_NAMES := test_external_dll test_dll_attach_failure test_thread_notificat
 	test_unhandled_exception test_msvcrt_mem test_dbghelp test_msvcrt_errno_locale test_msvcrt_putenv test_msvcrt_getenv_s test_msvcrt_putenv_s test_msvcrt_strdup test_msvcrt_stricmp test_msvcrt_errno_shim test_msvcrt_strcase test_msvcrt_strtol test_msvcrt_memicmp test_msvcrt_itoa test_msvcrt_wcsdup test_msvcrt_getpid test_msvcrt_wgetenv_s test_msvcrt_wputenv_s test_msvcrt_wputenv test_msvcrt_wgetenv
 # 32-bit guest SEH fixture: runs under wibo32 (i686 and x86_64 host builds), not under wibo64.
 ifneq ($(GUEST64),1)
-FIXTURE_NAMES += test_seh
+FIXTURE_NAMES += test_seh test_unwind_seh32
+# The 32-bit unwind walks the guest ebp chain, so its frames must keep frame pointers.
+TEST_CFLAGS_test_unwind_seh32 := -fno-omit-frame-pointer
 endif
 # x64 unwind tables are only registered by the wibo64 build.
 ifeq ($(GUEST64),1)
@@ -384,7 +386,7 @@ $(foreach d,$(FIXTURE_DLL_NAMES),$(eval TEST_DLL_SRC_$(d) ?= test/$(d).c))
 
 define FIXTURE_EXE_RULE
 $$(TEST_BIN_DIR)/$(1).exe: $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) | $$(TEST_BIN_DIR)
-	$$(MINGW_CC) -Wall -Wextra -O2 -I test -o $$@ $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) $$(TEST_LIBS_$(1))
+	$$(MINGW_CC) -Wall -Wextra -O2 $$(TEST_CFLAGS_$(1)) -I test -o $$@ $$(TEST_SRC_$(1)) $$(TEST_OBJS_$(1)) $$(TEST_LIBS_$(1))
 endef
 define FIXTURE_DLL_RULE
 $$(TEST_BIN_DIR)/$(1).dll: $$(TEST_DLL_SRC_$(1)) | $$(TEST_BIN_DIR)
