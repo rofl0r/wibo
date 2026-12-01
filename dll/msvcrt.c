@@ -1646,6 +1646,26 @@ void *CDECL msvcrt__fsopen(LPCSTR filename, LPCSTR mode, int shflag) {
 	return msvcrt_fopen(filename, mode);
 }
 
+// Reopens into the existing stream slot. The host closes the old FILE even when the
+// reopen fails, so the slot is cleared in that case.
+void *CDECL msvcrt_freopen(LPCSTR filename, LPCSTR mode, void *stream) {
+	HOST_CONTEXT_GUARD();
+	char hostMode[5];
+	long idx = streamIndex(stream);
+	FILE *f = hostStream(stream);
+	if (!filename || !mode || !f || !hostOpenMode(mode, hostMode)) {
+		errno = EINVAL;
+		return NULL;
+	}
+	char *path = files_pathFromWindows(filename);
+	FILE *reopened = freopen(path, hostMode, f);
+	free(path);
+	if (idx >= 3) {
+		g_hostStreams[idx] = reopened;
+	}
+	return reopened ? stream : NULL;
+}
+
 // The standard streams are never closed; fclose only flushes them.
 int CDECL msvcrt_fclose(void *stream) {
 	HOST_CONTEXT_GUARD();
@@ -3228,6 +3248,112 @@ int CDECL msvcrt__access(LPCSTR filename, int mode) {
 	return rc;
 }
 
+// Each call allocates a new handle table entry. The entry does not own the fd
+// (closeOnDestroy is false), so the entry is never closed and leaks until exit.
+HANDLE CDECL msvcrt__get_osfhandle(int fd) {
+	HOST_CONTEXT_GUARD();
+	int flags = fd >= 0 ? fcntl(fd, F_GETFL) : -1;
+	if (flags < 0) {
+		errno = EBADF;
+		return (HANDLE)-1;
+	}
+	if (fd <= 2) {
+		return (HANDLE)files_getStdHandle((DWORD)(-10 - fd));
+	}
+	FileObject *obj = FileObject_alloc(ObjectType_File, fd);
+	obj->base.closeOnDestroy = false;
+	uint32_t access;
+	switch (flags & O_ACCMODE) {
+	case O_RDONLY:
+		access = FILE_GENERIC_READ;
+		break;
+	case O_WRONLY:
+		access = FILE_GENERIC_WRITE;
+		break;
+	default:
+		access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+		break;
+	}
+	return Handles_alloc(wibo_handles(), &obj->base.base, access, 0);
+}
+
+// The MS _O_* flags have no effect here: the new fd inherits the host file's mode.
+int CDECL msvcrt__open_osfhandle(HANDLE osfhandle, int flags) {
+	HOST_CONTEXT_GUARD();
+	(void)flags;
+	ObjectBase *obj = Handles_getWithFlag(wibo_handles(), osfhandle, Of_FsObject, NULL);
+	if (!obj || !FsObject_valid((FsObject *)obj)) {
+		errno = EBADF;
+		return -1;
+	}
+	return dup(((FsObject *)obj)->fd);
+}
+
+// Reads a guest struct _utimbuf (wide=false, 32-bit times) or __utimbuf64 (wide=true).
+// A NULL buffer means the current time.
+static const struct timespec *utimbufTimes(const void *guest, bool wide, struct timespec ts[2]) {
+	if (!guest) {
+		return NULL;
+	}
+	if (wide) {
+		const struct {
+			int64_t actime;
+			int64_t modtime;
+		} *ub = guest;
+		ts[0].tv_sec = ub->actime;
+		ts[0].tv_nsec = 0;
+		ts[1].tv_sec = ub->modtime;
+		ts[1].tv_nsec = 0;
+		return ts;
+	}
+	const struct {
+		int32_t actime;
+		int32_t modtime;
+	} *ub = guest;
+	ts[0].tv_sec = ub->actime;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec = ub->modtime;
+	ts[1].tv_nsec = 0;
+	return ts;
+}
+
+static int utimeImpl(LPCSTR filename, const void *times, bool wide) {
+	if (!filename) {
+		errno = EINVAL;
+		return -1;
+	}
+	struct timespec ts[2];
+	char *path = files_pathFromWindows(filename);
+	int rc = utimensat(AT_FDCWD, path, utimbufTimes(times, wide, ts), 0);
+	free(path);
+	return rc;
+}
+
+static int futimeImpl(int fd, const void *times, bool wide) {
+	struct timespec ts[2];
+	return futimens(fd, utimbufTimes(times, wide, ts));
+}
+
+int CDECL msvcrt__utime(LPCSTR filename, const void *times) {
+	HOST_CONTEXT_GUARD();
+	return utimeImpl(filename, times, false);
+}
+
+int CDECL msvcrt__utime64(LPCSTR filename, const void *times) {
+	HOST_CONTEXT_GUARD();
+	return utimeImpl(filename, times, true);
+}
+
+int CDECL msvcrt__futime(int fd, const void *times) {
+	HOST_CONTEXT_GUARD();
+	return futimeImpl(fd, times, false);
+}
+
+int CDECL msvcrt__futime64(int fd, const void *times) {
+	HOST_CONTEXT_GUARD();
+	return futimeImpl(fd, times, true);
+}
+
 int CDECL msvcrt__unlink(LPCSTR filename) {
 	HOST_CONTEXT_GUARD();
 	char *path = files_pathFromWindows(filename);
@@ -3495,6 +3621,15 @@ LONG CDECL msvcrt_time(LONG *out) {
 	return now;
 }
 
+int64_t CDECL msvcrt__time64(int64_t *out) {
+	HOST_CONTEXT_GUARD();
+	int64_t now = (int64_t)time(NULL);
+	if (out) {
+		*out = now;
+	}
+	return now;
+}
+
 LPSTR CDECL msvcrt_ctime(const LONG *t) {
 	HOST_CONTEXT_GUARD();
 	time_t v = (time_t)*t;
@@ -3596,6 +3731,65 @@ int CDECL msvcrt__fstat(int fd, void *buf) {
 	int ret = fstat(fd, &st);
 	if (ret == 0) {
 		fillMsStat(buf, &st);
+	}
+	return ret;
+}
+
+// struct _stat64 has 64-bit size and times. The int64 field is 8-byte aligned under PE32+ and
+// 4-byte aligned under PE32, so the offset depends on the guest build. Fields are written by offset
+// to avoid depending on host struct layout.
+#ifdef WIBO_GUEST64
+#define MS_STAT64_SIZE_OFF 24
+#else
+#define MS_STAT64_SIZE_OFF 20
+#endif
+#define MS_STAT64_BYTES (MS_STAT64_SIZE_OFF + 32)
+
+static void fillMsStat64(void *guest, const struct stat *st) {
+	uint8_t *out = guest;
+	memset(out, 0, MS_STAT64_BYTES);
+	uint32_t dev = (uint32_t)st->st_dev;
+	uint16_t ino = (uint16_t)st->st_ino;
+	uint16_t mode = (uint16_t)st->st_mode;
+	int16_t nlink = (int16_t)st->st_nlink;
+	int16_t uid = (int16_t)st->st_uid;
+	int16_t gid = (int16_t)st->st_gid;
+	uint32_t rdev = (uint32_t)st->st_rdev;
+	int64_t size = (int64_t)st->st_size;
+	int64_t atime = (int64_t)st->st_atime;
+	int64_t mtime = (int64_t)st->st_mtime;
+	int64_t ctime = (int64_t)st->st_ctime;
+	memcpy(out + 0, &dev, 4);
+	memcpy(out + 4, &ino, 2);
+	memcpy(out + 6, &mode, 2);
+	memcpy(out + 8, &nlink, 2);
+	memcpy(out + 10, &uid, 2);
+	memcpy(out + 12, &gid, 2);
+	memcpy(out + 16, &rdev, 4);
+	memcpy(out + MS_STAT64_SIZE_OFF, &size, 8);
+	memcpy(out + MS_STAT64_SIZE_OFF + 8, &atime, 8);
+	memcpy(out + MS_STAT64_SIZE_OFF + 16, &mtime, 8);
+	memcpy(out + MS_STAT64_SIZE_OFF + 24, &ctime, 8);
+}
+
+int CDECL msvcrt__stat64(LPCSTR path, void *buf) {
+	HOST_CONTEXT_GUARD();
+	char *host = files_pathFromWindows(path);
+	struct stat st;
+	int ret = stat(host, &st);
+	free(host);
+	if (ret == 0) {
+		fillMsStat64(buf, &st);
+	}
+	return ret;
+}
+
+int CDECL msvcrt__fstat64(int fd, void *buf) {
+	HOST_CONTEXT_GUARD();
+	struct stat st;
+	int ret = fstat(fd, &st);
+	if (ret == 0) {
+		fillMsStat64(buf, &st);
 	}
 	return ret;
 }

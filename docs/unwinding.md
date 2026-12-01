@@ -174,8 +174,9 @@ Limits:
 - `RaiseException` only honours a redirected context if it is unchanged
   (`resumeRaisedException`). A filter that changes the context on a
   `RaiseException` record cannot resume there.
-- Only 32-bit guests use this path. The 64-bit `__C_specific_handler` is a
-  separate implementation, and the MS frame-call thunks for it are untested.
+- Only 32-bit guests use this path. `eh3Handler` is compiled out under
+  `WIBO_GUEST64`, so the FRAME thunks in `tools/gentramp.c` (`emitThunk64`)
+  have no caller and are untested.
 
 ## Win64 guests (PE32+, wibo64 on x86_64)
 
