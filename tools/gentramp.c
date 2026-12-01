@@ -1411,8 +1411,14 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tmov dword ptr [ecx+TEB_SP], esp");
     bline(o, "\tmov esp, ebp");
     if (!h2g) {
-        /* Link record { prev, H } at the top of the host frame, so a landing can find and pop it. */
-        bline(o, "\tpush ebp");
+        /* Link record { prev, edi, esi, ebx, boundary, guestSp } at R = H-24, where H is the enclosing host sp. A
+         * landing pops it to resume the guest, so it holds the guest's callee-saved registers, the boundary in effect
+         * at this call, and the guest sp used to pick the landing record. TEB_SP is G at this point. */
+        bline(o, "\tpush dword ptr [ecx+TEB_SP]");
+        bline(o, "\tpush dword ptr [ecx+TEB_BOUNDARY]");
+        bline(o, "\tpush ebx");
+        bline(o, "\tpush esi");
+        bline(o, "\tpush edi");
         bline(o, "\tpush dword ptr [ecx+TEB_GUEST_FRAME]");
         bline(o, "\tmov dword ptr [ecx+TEB_GUEST_FRAME], esp");
     }
@@ -1501,7 +1507,7 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tpop eax");
 
     if (!h2g) {
-        bline(o, "\tlea esp, [ebp-8]");
+        bline(o, "\tlea esp, [ebp-24]");
         bline(o, "\tpop dword ptr [ecx+TEB_GUEST_FRAME]");
     }
     bline(o, "\tmov esp, ebp");
@@ -1647,7 +1653,10 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tmov rbp, qword ptr [rbx+TEB_SP]");
     bline(o, "\tmov qword ptr [rbx+TEB_SP], rsp");
     bline(o, "\tmov rsp, rbp");
-    /* Link record { prev, H } at the top of the host frame, so a landing can find and pop it. */
+    /* Link record { prev, H, boundary, G } at R = H-32. A landing pops it to resume the guest. G is the guest stack
+     * pointer, whose slots hold the guest's ebx, edi and esi. */
+    bline(o, "\tpush r10");
+    bline(o, "\tpush qword ptr [rbx+TEB_BOUNDARY]");
     bline(o, "\tpush rbp");
     bline(o, "\tpush qword ptr [rbx+TEB_GUEST_FRAME]");
     bline(o, "\tmov qword ptr [rbx+TEB_GUEST_FRAME], rsp");
@@ -1707,7 +1716,7 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tpop rax");
     if (typeSize(f->ret) > 4)
         bline(o, "\tmov rdx, rax\n\tshr rdx, 32");
-    bline(o, "\tlea rsp, [rbp-16]");
+    bline(o, "\tlea rsp, [rbp-32]");
     bline(o, "\tpop qword ptr [rbx+TEB_GUEST_FRAME]");
     bline(o, "\tmov rsp, qword ptr [rbx+TEB_SP]");
     bline(o, "\tmov qword ptr [rbx+TEB_SP], rbp");
