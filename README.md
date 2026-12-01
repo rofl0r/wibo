@@ -219,8 +219,19 @@ It serves the bundled DLLs, and any children it spawns, from memory.
       `EXCEPTION_COLLIDED_UNWIND` is not handled.
     - `RtlUnwindEx` from host code uses the innermost guest call as its
       origin. The walk may then start from the wrong frame.
-    - 32-bit guests do not unwind. `RtlUnwindEx` prints an error and
-      exits with status 1.
+    - 32-bit guests unwind by walking the EBP chain. A frame without
+      EBP (for example `-fomit-frame-pointer` code between the raise
+      and the target) makes the walk fail, which is fatal.
+    - 32-bit `RtlUnwindEx` discards host frames between the unwind
+      call and the enclosing host-to-guest boundary without running
+      their cleanup. A host frame that holds a lock is skipped.
+    - 32-bit landing restores ESP, EBP, EIP, and EAX. EBX, ESI, and EDI
+      are restored approximately from the link record, and EFLAGS is
+      not restored.
+    - Handlers below the target receive `EXCEPTION_UNWINDING`. A
+      handler that returns anything other than `ExceptionContinueSearch`
+      is fatal, as is a nested `RtlUnwindEx` during an unwind. The
+      target's own handler is not called.
   - C++ `throw`/`catch` (`__CxxFrameHandler3`) is not supported.
 - An unhandled exception (a guest fault or `RaiseException`) calls the
   `SetUnhandledExceptionFilter` filter. It prints
