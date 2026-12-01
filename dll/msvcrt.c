@@ -251,16 +251,17 @@ static void appendHost(OutBuf *o, const char *fmt, ...) {
 }
 
 // Variadic arguments occupy one slot per guest argument: 4 bytes for wibo32
-// guests and 8 bytes for wibo64 guests. The host va_list always holds 8-byte
-// slots, because gentramp widens each guest slot before calling the host.
-// printf reads the host va_list that the thunk filled; vfprintf reads an MS
-// va_list, a pointer to consecutive guest slots.
+// guests and 8 bytes for wibo64 guests. The host va_list holds one host-word
+// slot per guest slot: gentramp widens each slot to 8 bytes on an x86_64 host
+// and passes 4-byte slots on an i686 host. printf reads the host va_list that
+// the thunk filled; vfprintf reads an MS va_list, a pointer to consecutive
+// guest slots.
 typedef struct {
 	va_list *host;
 	const GUEST_PTR *ms;
 } ArgSource;
 
-static uint64_t nextArg(ArgSource *src) { return src->host ? va_arg(*src->host, uint64_t) : *src->ms++; }
+static uint64_t nextArg(ArgSource *src) { return src->host ? va_arg(*src->host, uintptr_t) : *src->ms++; }
 
 // An 8-byte argument (long long, double) takes two slots on wibo32, low word
 // first.

@@ -1370,6 +1370,10 @@ static long retSizeOrDie(const Sig *f) {
     return size;
 }
 
+/* Variadic guests: slots past the declared parameters are forwarded to the host as extra arguments, so the
+ * host's va_arg sees the MS argument list. The host only reads the slots the format consumes. */
+static const int kVarargSlots = 16;
+
 static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     const char *callTarget = h2g ? "[eax+4]" : f->name;
     long align = h2g ? 0 : 16;
@@ -1377,7 +1381,27 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     if (f->variadic) {
         if (f->sourceCc != CC_C || f->targetCc != CC_C)
             fatal("variadic function %s must be cdecl", f->name);
-        bline(o, "\tjmp %s", callTarget);
+        if (h2g) {
+            bline(o, "\tjmp %s", callTarget);
+            return;
+        }
+        /* A bare jump would run the host without the TEB segment swap or the errno hooks. Forward the
+         * slots as extra fixed arguments instead, so the guest-to-host path runs unchanged. */
+        if (f->nargs > 8)
+            fatal("variadic function %s has too many fixed arguments", f->name);
+        static Ty *sU32;
+        if (!sU32)
+            sU32 = newTy(TY_UINT);
+        Ty *slotArgs[kVarargSlots + 8];
+        for (int i = 0; i < f->nargs; i++)
+            slotArgs[i] = f->args[i];
+        for (int i = f->nargs; i < f->nargs + kVarargSlots; i++)
+            slotArgs[i] = sU32;
+        Sig slotSig = *f;
+        slotSig.variadic = 0;
+        slotSig.args = slotArgs;
+        slotSig.nargs = f->nargs + kVarargSlots;
+        emitThunk32(o, &slotSig, 0);
         return;
     }
 
@@ -1526,10 +1550,6 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     else
         bline(o, "\tret");
 }
-
-/* Variadic guests: slots past the declared parameters are forwarded as 64-bit integers, so the
- * host's va_arg sees the MS argument list. The host only reads the slots the format consumes. */
-static const int kVarargSlots = 16;
 
 static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     const char *callTarget = h2g ? "edi" : f->name;
