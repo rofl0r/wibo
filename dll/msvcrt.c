@@ -7,14 +7,21 @@
 #include "files.h"
 #include "heap.h"
 #include "kernel32/errhandlingapi.h"
+#include "kernel32/handleapi.h"
 #include "kernel32/internal.h"
+#include "kernel32/processthreadsapi.h"
+#include "kernel32/synchapi.h"
 #include "modules.h"
 #include "strutil.h"
 
 #include "msvcrt_trampolines.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <fnmatch.h>
+#include <sys/stat.h>
 #include <limits.h>
 #include <locale.h>
 #include <pthread.h>
@@ -24,8 +31,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <wctype.h>
+
 
 extern char **environ;
 
@@ -143,7 +152,6 @@ static void guestFree(void *ptr) {
 // slots. Per-thread slots need no lock.
 static pthread_mutex_t g_guestStringMutex = PTHREAD_MUTEX_INITIALIZER;
 
-#ifndef WIBO_GUEST64
 static char *guestStringCopy(const char *s) {
 	size_t n = strlen(s) + 1;
 	char *copy = wibo_heap_guestMalloc(n);
@@ -153,6 +161,7 @@ static char *guestStringCopy(const char *s) {
 	return copy;
 }
 
+#ifndef WIBO_GUEST64
 // A slot owns at most one guest copy. Refilling it frees the previous copy, so
 // the pointer stays valid until the same slot is refilled. A NULL source leaves
 // the slot untouched.
@@ -549,6 +558,70 @@ static int printToStream(FILE *f, LPCSTR fmt, ArgSource *src) {
 	return n;
 }
 
+// MS ctype bits. Only the C locale is implemented.
+enum {
+	kCtypeUpper = 0x0001,
+	kCtypeLower = 0x0002,
+	kCtypeDigit = 0x0004,
+	kCtypeSpace = 0x0008,
+	kCtypePunct = 0x0010,
+	kCtypeControl = 0x0020,
+	kCtypeBlank = 0x0040,
+	kCtypeHex = 0x0080,
+	kCtypeAlpha = 0x0100,
+};
+
+static GUEST_PTR g_pctype;
+static unsigned short *g_pctypeTable;
+static unsigned char g_mbctype[257];
+static int g_mbCurMax = 1;
+static int g_adjustFdiv;
+// Low word of GetVersion() (see dll/kernel32/sysinfoapi.c): major in the low byte, minor in the high byte.
+static unsigned int g_osver = 6 | (2 << 8);
+static int g_mbcp;
+static int g_doserrno;
+
+// _pctype points one element into a 257-entry table so that index -1 (EOF) is valid, as in the MS CRT.
+static void initCtypeTable(void) {
+	if (g_pctypeTable) {
+		return;
+	}
+	unsigned short *table = guestAlloc(257 * sizeof(unsigned short));
+	for (int c = 0; c < 256; c++) {
+		unsigned short bits = 0;
+		if (isupper(c)) {
+			bits |= kCtypeUpper;
+		}
+		if (islower(c)) {
+			bits |= kCtypeLower;
+		}
+		if (isdigit(c)) {
+			bits |= kCtypeDigit;
+		}
+		if (isspace(c)) {
+			bits |= kCtypeSpace;
+		}
+		if (ispunct(c)) {
+			bits |= kCtypePunct;
+		}
+		if (iscntrl(c)) {
+			bits |= kCtypeControl;
+		}
+		if (c == ' ' || c == '\t') {
+			bits |= kCtypeBlank;
+		}
+		if (isxdigit(c)) {
+			bits |= kCtypeHex;
+		}
+		if (isalpha(c)) {
+			bits |= kCtypeAlpha;
+		}
+		table[c + 1] = bits;
+	}
+	g_pctypeTable = table + 1;
+	g_pctype = toGuestPtr(g_pctypeTable);
+}
+
 static void *msvcrtDataByName(const char *name) {
 	if (strcmp(name, "_commode") == 0) {
 		return &g_commode;
@@ -562,10 +635,30 @@ static void *msvcrtDataByName(const char *name) {
 	if (strcmp(name, "_iob") == 0) {
 		return g_iob;
 	}
+	if (strcmp(name, "_pctype") == 0) {
+		initCtypeTable();
+		return &g_pctype;
+	}
+	if (strcmp(name, "_mbctype") == 0) {
+		return g_mbctype;
+	}
+	if (strcmp(name, "__mb_cur_max") == 0) {
+		return &g_mbCurMax;
+	}
+	if (strcmp(name, "_adjust_fdiv") == 0) {
+		return &g_adjustFdiv;
+	}
+	if (strcmp(name, "_osver") == 0) {
+		return &g_osver;
+	}
 	return NULL;
 }
 
 static void *msvcrtResolveByName(const char *name) {
+	if (strcmp(name, "??2@YAPAXI@Z") == 0)
+		return msvcrtThunkByName("operator_new");
+	if (strcmp(name, "??3@YAXPAX@Z") == 0)
+		return msvcrtThunkByName("operator_delete");
 	void *data = msvcrtDataByName(name);
 	return data ? data : msvcrtThunkByName(name);
 }
@@ -594,6 +687,14 @@ void *CDECL msvcrt_calloc(SIZE_T count, SIZE_T size) {
 void CDECL msvcrt_free(void *ptr) {
 	HOST_CONTEXT_GUARD();
 	guestFree(ptr);
+}
+
+void *CDECL msvcrt_operator_new(ULONG size) {
+	return msvcrt_malloc(size);
+}
+
+void CDECL msvcrt_operator_delete(void *ptr) {
+	msvcrt_free(ptr);
 }
 
 void *CDECL msvcrt_memcpy(void *dest, const void *src, SIZE_T count) {
@@ -862,6 +963,10 @@ LPSTR CDECL msvcrt_strerror(int errnum) {
 #endif
 }
 
+LPSTR CDECL msvcrt__strerror(int errnum) {
+	return msvcrt_strerror(errnum);
+}
+
 int CDECL msvcrt_tolower(int ch) {
 	HOST_CONTEXT_GUARD();
 	return tolower(ch);
@@ -1015,6 +1120,471 @@ int CDECL_VARARG msvcrt_printf(LPCSTR format, ...) {
 	return n;
 }
 
+int CDECL msvcrt_vprintf(LPCSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	return printToStream(stdout, format, &src);
+}
+
+// Formats into a NUL-terminated guest buffer. Returns the character count.
+static int formatToGuest(char *dst, LPCSTR fmt, ArgSource *src) {
+	OutBuf o = {0};
+	formatMs(&o, fmt, src);
+	int n = (int)o.len;
+	memcpy(dst, o.data, o.len + 1);
+	free(o.data);
+	return n;
+}
+
+// MS _snprintf semantics: a result that fits is NUL-terminated; a truncated
+// result writes exactly count bytes with no terminator and returns -1.
+static int formatBounded(char *dst, SIZE_T count, LPCSTR fmt, ArgSource *src) {
+	OutBuf o = {0};
+	formatMs(&o, fmt, src);
+	int ret;
+	if (o.len < count) {
+		memcpy(dst, o.data, o.len + 1);
+		ret = (int)o.len;
+	} else {
+		if (count) {
+			memcpy(dst, o.data, count);
+		}
+		ret = -1;
+	}
+	free(o.data);
+	return ret;
+}
+
+int CDECL_VARARG msvcrt_sprintf(LPSTR buf, LPCSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = formatToGuest(buf, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL msvcrt_vsprintf(LPSTR buf, LPCSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	return formatToGuest(buf, format, &src);
+}
+
+// scanf reads either a guest string (pos indexes it) or a host FILE. pos counts
+// consumed characters, which is what %n stores.
+typedef struct {
+	const char *s;
+	FILE *f;
+	size_t pos;
+} ScanIn;
+
+static int scanPeek(ScanIn *in) {
+	if (in->f) {
+		int c = getc(in->f);
+		if (c != EOF) {
+			ungetc(c, in->f);
+		}
+		return c;
+	}
+	return in->s[in->pos] ? (unsigned char)in->s[in->pos] : EOF;
+}
+
+static int scanGet(ScanIn *in) {
+	int c = in->f ? getc(in->f) : scanPeek(in);
+	if (c != EOF) {
+		in->pos++;
+	}
+	return c;
+}
+
+static void scanSkipSpace(ScanIn *in) {
+	int c;
+	while ((c = scanPeek(in)) != EOF && isspace(c)) {
+		scanGet(in);
+	}
+}
+
+static bool scanDigitOk(int c, int base) {
+	switch (base) {
+	case 8:
+		return c >= '0' && c <= '7';
+	case 10:
+		return isdigit(c);
+	case 16:
+		return isxdigit(c);
+	default:
+		return false;
+	}
+}
+
+// Appends the next input character to buf if it is one of chars.
+static bool scanTakeOneOf(ScanIn *in, char *buf, size_t *n, size_t limit, const char *chars) {
+	int c = scanPeek(in);
+	if (*n < limit && c != EOF && strchr(chars, c)) {
+		buf[(*n)++] = (char)scanGet(in);
+		return true;
+	}
+	return false;
+}
+
+static size_t scanTakeDecimal(ScanIn *in, char *buf, size_t *n, size_t limit) {
+	size_t count = 0;
+	int c;
+	while (*n < limit && (c = scanPeek(in)) != EOF && isdigit(c)) {
+		buf[(*n)++] = (char)scanGet(in);
+		count++;
+	}
+	return count;
+}
+
+// Stores the low `bytes` of value; the guest is little-endian, so this is the value's natural width.
+static void storeScanned(uint64_t target, uint64_t value, size_t bytes) {
+	if (target) {
+		memcpy((void *)(uintptr_t)target, &value, bytes);
+	}
+}
+
+// MS scanf semantics: input failure before the first conversion returns EOF;
+// a matching failure returns the count assigned so far.
+static int scanCore(ScanIn *in, LPCSTR fmt, ArgSource *src) {
+	int assigned = 0;
+	int attempted = 0;
+	for (const char *p = fmt; *p; p++) {
+		if (isspace((unsigned char)*p)) {
+			scanSkipSpace(in);
+			continue;
+		}
+		if (*p != '%') {
+			int c = scanPeek(in);
+			if (c == EOF) {
+				return attempted ? assigned : EOF;
+			}
+			if (c != (unsigned char)*p) {
+				return assigned;
+			}
+			scanGet(in);
+			continue;
+		}
+		p++;
+		if (*p == '%') {
+			int c = scanPeek(in);
+			if (c == EOF) {
+				return attempted ? assigned : EOF;
+			}
+			if (c != '%') {
+				return assigned;
+			}
+			scanGet(in);
+			continue;
+		}
+		bool suppress = *p == '*';
+		if (suppress) {
+			p++;
+		}
+		int width = 0;
+		while (isdigit((unsigned char)*p)) {
+			width = width * 10 + (*p++ - '0');
+		}
+		size_t bytes = 4;
+		bool dbl = false;
+		switch (*p) {
+		case 'h':
+			bytes = 2;
+			p++;
+			if (*p == 'h') {
+				bytes = 1;
+				p++;
+			}
+			break;
+		case 'l':
+			dbl = true;
+			p++;
+			if (*p == 'l') {
+				bytes = 8;
+				p++;
+			}
+			break;
+		case 'L':
+			dbl = true;
+			bytes = 8;
+			p++;
+			break;
+		case 'I':
+			if (p[1] == '6' && p[2] == '4') {
+				bytes = 8;
+				dbl = true;
+				p += 3;
+			} else if (p[1] == '3' && p[2] == '2') {
+				p += 3;
+			}
+			break;
+		}
+		char conv = *p;
+		if (!conv) {
+			return assigned;
+		}
+		if (conv == 'n') {
+			if (!suppress) {
+				storeScanned(nextArg(src), in->pos, bytes);
+			}
+			continue;
+		}
+		attempted++;
+		if (conv != 'c' && conv != '[') {
+			scanSkipSpace(in);
+		}
+		int c = scanPeek(in);
+		if (c == EOF) {
+			return attempted == 1 ? EOF : assigned;
+		}
+		switch (conv) {
+		case 'd':
+		case 'i':
+		case 'u':
+		case 'x':
+		case 'X':
+		case 'o':
+		case 'p': {
+			int base = conv == 'i' ? 0 : conv == 'o' ? 8 : (conv == 'x' || conv == 'X' || conv == 'p') ? 16 : 10;
+			if (conv == 'p') {
+				bytes = sizeof(GUEST_PTR);
+			}
+			size_t limit = width > 0 && width < 63 ? (size_t)width : 63;
+			char buf[64];
+			size_t n = 0;
+			bool any = false;
+			if (c == '+' || c == '-') {
+				scanTakeOneOf(in, buf, &n, limit, "+-");
+				c = scanPeek(in);
+			}
+			if (c == '0') {
+				buf[n++] = (char)scanGet(in);
+				any = true;
+				c = scanPeek(in);
+				if ((base == 0 || base == 16) && (c == 'x' || c == 'X') && n < limit) {
+					base = 16;
+					buf[n++] = (char)scanGet(in);
+					c = scanPeek(in);
+				} else if (base == 0) {
+					base = 8;
+				}
+			}
+			if (base == 0) {
+				base = 10;
+			}
+			while (n < limit && c != EOF && scanDigitOk(c, base)) {
+				buf[n++] = (char)scanGet(in);
+				any = true;
+				c = scanPeek(in);
+			}
+			if (!any) {
+				return assigned;
+			}
+			buf[n] = '\0';
+			if (!suppress) {
+				uint64_t target = nextArg(src);
+				uint64_t value = (conv == 'd' || conv == 'i') ? (uint64_t)strtoll(buf, NULL, base)
+														  : (uint64_t)strtoull(buf, NULL, base);
+				storeScanned(target, value, bytes);
+				assigned++;
+			}
+			break;
+		}
+		case 'c': {
+			int w = width > 0 ? width : 1;
+			uint64_t target = suppress ? 0 : nextArg(src);
+			for (int i = 0; i < w; i++) {
+				int ch = scanGet(in);
+				if (ch == EOF) {
+					break;
+				}
+				if (target) {
+					((char *)(uintptr_t)target)[i] = (char)ch;
+				}
+			}
+			if (!suppress) {
+				assigned++;
+			}
+			break;
+		}
+		case 's': {
+			uint64_t target = suppress ? 0 : nextArg(src);
+			char *dst = (char *)(uintptr_t)target;
+			size_t limit = width > 0 ? (size_t)width : SIZE_MAX;
+			size_t i = 0;
+			int ch;
+			while (i < limit && (ch = scanPeek(in)) != EOF && !isspace(ch)) {
+				scanGet(in);
+				if (dst) {
+					dst[i] = (char)ch;
+				}
+				i++;
+			}
+			if (dst) {
+				dst[i] = '\0';
+			}
+			if (!suppress) {
+				assigned++;
+			}
+			break;
+		}
+		case '[': {
+			bool set[256] = {false};
+			bool negate = false;
+			p++;
+			if (*p == '^') {
+				negate = true;
+				p++;
+			}
+			if (*p == ']') {
+				set[(unsigned char)']'] = true;
+				p++;
+			}
+			while (*p && *p != ']') {
+				unsigned char lo = (unsigned char)*p++;
+				if (p[0] == '-' && p[1] && p[1] != ']') {
+					unsigned char hi = (unsigned char)p[1];
+					for (int ch = lo; ch <= hi; ch++) {
+						set[ch] = true;
+					}
+					p += 2;
+				} else {
+					set[lo] = true;
+				}
+			}
+			if (!*p) {
+				return assigned;
+			}
+			uint64_t target = suppress ? 0 : nextArg(src);
+			char *dst = (char *)(uintptr_t)target;
+			size_t limit = width > 0 ? (size_t)width : SIZE_MAX;
+			size_t i = 0;
+			int ch;
+			while (i < limit && (ch = scanPeek(in)) != EOF && set[ch] != negate) {
+				scanGet(in);
+				if (dst) {
+					dst[i] = (char)ch;
+				}
+				i++;
+			}
+			if (i == 0) {
+				return assigned;
+			}
+			if (dst) {
+				dst[i] = '\0';
+			}
+			if (!suppress) {
+				assigned++;
+			}
+			break;
+		}
+		case 'e':
+		case 'E':
+		case 'f':
+		case 'F':
+		case 'g':
+		case 'G':
+		case 'a': {
+			char buf[128];
+			size_t n = 0;
+			size_t limit = width > 0 && width < 127 ? (size_t)width : 127;
+			scanTakeOneOf(in, buf, &n, limit, "+-");
+			size_t digits = scanTakeDecimal(in, buf, &n, limit);
+			if (scanTakeOneOf(in, buf, &n, limit, ".")) {
+				digits += scanTakeDecimal(in, buf, &n, limit);
+			}
+			if (!digits) {
+				return assigned;
+			}
+			if (scanTakeOneOf(in, buf, &n, limit, "eE")) {
+				scanTakeOneOf(in, buf, &n, limit, "+-");
+				scanTakeDecimal(in, buf, &n, limit);
+			}
+			buf[n] = '\0';
+			if (!suppress) {
+				uint64_t target = nextArg(src);
+				if (target) {
+					double d = strtod(buf, NULL);
+					if (dbl) {
+						memcpy((void *)(uintptr_t)target, &d, sizeof d);
+					} else {
+						float f = (float)d;
+						memcpy((void *)(uintptr_t)target, &f, sizeof f);
+					}
+				}
+				assigned++;
+			}
+			break;
+		}
+		default:
+			return assigned;
+		}
+	}
+	return assigned;
+}
+
+int CDECL_VARARG msvcrt_sscanf(LPCSTR str, LPCSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	ScanIn in = {.s = str, .f = NULL, .pos = 0};
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = scanCore(&in, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL msvcrt_vsscanf(LPCSTR str, LPCSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ScanIn in = {.s = str, .f = NULL, .pos = 0};
+	ArgSource src = {.host = NULL, .ms = ap};
+	return scanCore(&in, format, &src);
+}
+
+int CDECL_VARARG msvcrt_scanf(LPCSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	ScanIn in = {.s = NULL, .f = stdin, .pos = 0};
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = scanCore(&in, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL_VARARG msvcrt_fscanf(void *stream, LPCSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	if (!f) {
+		errno = EINVAL;
+		return EOF;
+	}
+	va_list ap;
+	va_start(ap, format);
+	ScanIn in = {.s = NULL, .f = f, .pos = 0};
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = scanCore(&in, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL_VARARG msvcrt__snprintf(LPSTR buf, SIZE_T count, LPCSTR format, ...) {
+	HOST_CONTEXT_GUARD();
+	va_list ap;
+	va_start(ap, format);
+	ArgSource src = {.host = &ap, .ms = NULL};
+	int n = formatBounded(buf, count, format, &src);
+	va_end(ap);
+	return n;
+}
+
+int CDECL msvcrt__vsnprintf(LPSTR buf, SIZE_T count, LPCSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	return formatBounded(buf, count, format, &src);
+}
+
 // Maps an MS fopen mode to a host mode. Text/binary, encoding, and commit flags
 // have no effect on Linux.
 static int hostOpenMode(LPCSTR mode, char out[5]) {
@@ -1066,6 +1636,13 @@ void *CDECL msvcrt_fopen(LPCSTR filename, LPCSTR mode) {
 	}
 	g_hostStreams[idx] = f;
 	return g_iob + idx * MSVCRT_FILE_SIZE;
+}
+
+// Share flags are not enforced; the host file is opened as plain fopen would.
+void *CDECL msvcrt__fsopen(LPCSTR filename, LPCSTR mode, int shflag) {
+	HOST_CONTEXT_GUARD();
+	(void)shflag;
+	return msvcrt_fopen(filename, mode);
 }
 
 // The standard streams are never closed; fclose only flushes them.
@@ -1187,6 +1764,92 @@ SIZE_T CDECL msvcrt_fwrite(const void *buf, SIZE_T size, SIZE_T count, void *str
 	return f ? fwrite(buf, size, count, f) : 0;
 }
 
+int CDECL msvcrt_getchar(void) {
+	HOST_CONTEXT_GUARD();
+	return fgetc(stdin);
+}
+
+int CDECL msvcrt_putchar(int ch) {
+	HOST_CONTEXT_GUARD();
+	return fputc(ch, stdout);
+}
+
+int CDECL msvcrt_putc(int ch, void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	return f ? fputc(ch, f) : EOF;
+}
+
+// MS getc/putc macros keep _cnt negative, so every character goes through these.
+int CDECL msvcrt__filbuf(void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	return f ? fgetc(f) : EOF;
+}
+
+int CDECL msvcrt__flsbuf(int ch, void *stream) {
+	HOST_CONTEXT_GUARD();
+	FILE *f = hostStream(stream);
+	return f ? fputc(ch, f) : EOF;
+}
+
+int CDECL msvcrt_remove(LPCSTR path) {
+	HOST_CONTEXT_GUARD();
+	char *host = files_pathFromWindows(path);
+	int ret = remove(host);
+	free(host);
+	return ret;
+}
+
+// POSIX rename replaces an existing target; MS rename fails with EEXIST.
+int CDECL msvcrt_rename(LPCSTR oldName, LPCSTR newName) {
+	HOST_CONTEXT_GUARD();
+	char *from = files_pathFromWindows(oldName);
+	char *to = files_pathFromWindows(newName);
+	int ret;
+	if (access(to, F_OK) == 0) {
+		errno = EEXIST;
+		ret = -1;
+	} else {
+		ret = rename(from, to);
+	}
+	free(from);
+	free(to);
+	return ret;
+}
+
+// Returns the number of streams closed, or EOF if any close failed.
+int CDECL msvcrt__fcloseall(void) {
+	HOST_CONTEXT_GUARD();
+	int count = 0;
+	int ret = 0;
+	for (size_t idx = 3; idx < MSVCRT_IOB_COUNT; idx++) {
+		if (g_hostStreams[idx]) {
+			if (fclose(g_hostStreams[idx]) == 0) {
+				count++;
+			} else {
+				ret = EOF;
+			}
+			g_hostStreams[idx] = NULL;
+		}
+	}
+	fflush(NULL);
+	return ret == EOF ? EOF : count;
+}
+
+// Returns the number of open streams, including the three standard ones.
+int CDECL msvcrt__flushall(void) {
+	HOST_CONTEXT_GUARD();
+	int count = 3;
+	for (size_t idx = 3; idx < MSVCRT_IOB_COUNT; idx++) {
+		if (g_hostStreams[idx]) {
+			count++;
+		}
+	}
+	fflush(NULL);
+	return count;
+}
+
 int CDECL msvcrt_puts(LPCSTR str) {
 	HOST_CONTEXT_GUARD();
 	return puts(str);
@@ -1281,6 +1944,13 @@ void *CDECL msvcrt__onexit(MSVCRT_PVFV fn) {
 	}
 	g_onexit[g_onexitCount++] = fn;
 	return (void *)fn;
+}
+
+void *CDECL msvcrt___dllonexit(MSVCRT_PVFV fn, void *pbegin, void *pend) {
+	HOST_CONTEXT_GUARD();
+	(void)pbegin;
+	(void)pend;
+	return msvcrt__onexit(fn);
 }
 
 int CDECL msvcrt_atexit(MSVCRT_PVFV fn) {
@@ -1631,15 +2301,47 @@ static GUEST_PTR guestStringArray(char **items) {
 #endif
 }
 
+// Guest-visible copies of argv[0] and the environment. Filled on first use so
+// the __p_ accessors work whether or not __getmainargs has run.
+static GUEST_PTR g_pgmptr;
+static bool g_guestEnvReady;
+
+static void ensureGuestEnv(void) {
+	if (g_guestEnvReady) {
+		return;
+	}
+	g_guestEnvReady = true;
+	g_initenv = guestStringArray(environ);
+	g_pgmptr = toGuestPtr(guestStringCopy(wibo_argc > 0 ? wibo_argv[0] : ""));
+}
+
 int CDECL msvcrt___getmainargs(int *argc, GUEST_PTR *argv, GUEST_PTR *envp, int doWildCard, void *startInfo) {
 	HOST_CONTEXT_GUARD();
 	(void)doWildCard;
 	(void)startInfo;
+	ensureGuestEnv();
 	*argc = wibo_argc;
 	*argv = guestStringArray(wibo_argv);
-	*envp = guestStringArray(environ);
-	g_initenv = *envp;
+	*envp = g_initenv;
 	return 0;
+}
+
+GUEST_PTR *CDECL msvcrt___p___initenv(void) {
+	HOST_CONTEXT_GUARD();
+	ensureGuestEnv();
+	return &g_initenv;
+}
+
+GUEST_PTR *CDECL msvcrt___p__environ(void) {
+	HOST_CONTEXT_GUARD();
+	ensureGuestEnv();
+	return &g_initenv;
+}
+
+GUEST_PTR *CDECL msvcrt___p__pgmptr(void) {
+	HOST_CONTEXT_GUARD();
+	ensureGuestEnv();
+	return &g_pgmptr;
 }
 
 // The app type, locks, and the usermatherr handler are only consulted by
@@ -1857,6 +2559,1171 @@ void *CDECL msvcrt_signal(int sig, void *handler) {
 	MSVCRT_SIGHANDLER previous = g_sigHandlers[slot];
 	g_sigHandlers[slot] = (MSVCRT_SIGHANDLER)handler;
 	return (void *)previous;
+}
+
+static bool isCtypeInput(int ch) {
+	return ch >= -1 && ch <= 255;
+}
+
+static int ctypeTest(int ch, int (*predicate)(int)) {
+	return isCtypeInput(ch) && predicate(ch);
+}
+
+int CDECL msvcrt_isalnum(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, isalnum);
+}
+
+int CDECL msvcrt_isalpha(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, isalpha);
+}
+
+int CDECL msvcrt_isdigit(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, isdigit);
+}
+
+int CDECL msvcrt_isprint(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, isprint);
+}
+
+int CDECL msvcrt_ispunct(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, ispunct);
+}
+
+int CDECL msvcrt_isspace(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, isspace);
+}
+
+int CDECL msvcrt_isxdigit(int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest(ch, isxdigit);
+}
+
+int CDECL msvcrt_toupper(int ch) {
+	HOST_CONTEXT_GUARD();
+	return isCtypeInput(ch) ? toupper(ch) : ch;
+}
+
+int CDECL msvcrt__isctype(int ch, int mask) {
+	HOST_CONTEXT_GUARD();
+	initCtypeTable();
+	return isCtypeInput(ch) ? (g_pctypeTable[ch] & mask) : 0;
+}
+
+int CDECL msvcrt__getmbcp(void) {
+	HOST_CONTEXT_GUARD();
+	return g_mbcp;
+}
+
+// Only the C locale (code page 0) is implemented.
+int CDECL msvcrt__setmbcp(int cp) {
+	HOST_CONTEXT_GUARD();
+	if (cp != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	g_mbcp = cp;
+	return 0;
+}
+
+int CDECL msvcrt__ismbblead(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	(void)ch;
+	return 0;
+}
+
+int CDECL msvcrt__ismbcalnum(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest((int)ch, isalnum);
+}
+
+int CDECL msvcrt__ismbcalpha(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest((int)ch, isalpha);
+}
+
+int CDECL msvcrt__ismbcdigit(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest((int)ch, isdigit);
+}
+
+int CDECL msvcrt__ismbcspace(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return ctypeTest((int)ch, isspace);
+}
+
+int CDECL msvcrt__mbclen(LPCSTR str) {
+	HOST_CONTEXT_GUARD();
+	(void)str;
+	return 1;
+}
+
+unsigned int CDECL msvcrt__mbctolower(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return ch <= 255 ? (unsigned int)tolower((int)ch) : ch;
+}
+
+unsigned int CDECL msvcrt__mbctoupper(unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return ch <= 255 ? (unsigned int)toupper((int)ch) : ch;
+}
+
+void CDECL msvcrt__mbccpy(LPSTR dest, LPCSTR src) {
+	HOST_CONTEXT_GUARD();
+	dest[0] = src[0];
+}
+
+LPSTR CDECL msvcrt__mbsinc(LPCSTR str) {
+	HOST_CONTEXT_GUARD();
+	return (LPSTR)str + (str[0] ? 1 : 0);
+}
+
+LPSTR CDECL msvcrt__mbsdec(LPCSTR start, LPCSTR cur) {
+	HOST_CONTEXT_GUARD();
+	return cur > start ? (LPSTR)(cur - 1) : NULL;
+}
+
+int CDECL msvcrt__mbstrlen(LPCSTR str) {
+	HOST_CONTEXT_GUARD();
+	return (int)strlen(str);
+}
+
+int CDECL msvcrt__mbscmp(LPCSTR a, LPCSTR b) {
+	HOST_CONTEXT_GUARD();
+	return strcmp(a, b);
+}
+
+int CDECL msvcrt__mbsicmp(LPCSTR a, LPCSTR b) {
+	HOST_CONTEXT_GUARD();
+	return strcasecmp(a, b);
+}
+
+int CDECL msvcrt__mbsncmp(LPCSTR a, LPCSTR b, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncmp(a, b, count);
+}
+
+int CDECL msvcrt__mbsnbcmp(LPCSTR a, LPCSTR b, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncmp(a, b, count);
+}
+
+int CDECL msvcrt__mbsnbicmp(LPCSTR a, LPCSTR b, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncasecmp(a, b, count);
+}
+
+LPSTR CDECL msvcrt__mbsnbcpy(LPSTR dest, LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncpy(dest, src, count);
+}
+
+LPSTR CDECL msvcrt__mbslwr(LPSTR str) {
+	HOST_CONTEXT_GUARD();
+	for (LPSTR p = str; *p; p++) {
+		*p = (char)tolower((unsigned char)*p);
+	}
+	return str;
+}
+
+LPSTR CDECL msvcrt__mbsupr(LPSTR str) {
+	HOST_CONTEXT_GUARD();
+	for (LPSTR p = str; *p; p++) {
+		*p = (char)toupper((unsigned char)*p);
+	}
+	return str;
+}
+
+LPSTR CDECL msvcrt__mbsstr(LPCSTR str, LPCSTR sub) {
+	HOST_CONTEXT_GUARD();
+	return strstr(str, sub);
+}
+
+LPSTR CDECL msvcrt__mbschr(LPCSTR str, unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return strchr(str, (int)ch);
+}
+
+LPSTR CDECL msvcrt__mbsrchr(LPCSTR str, unsigned int ch) {
+	HOST_CONTEXT_GUARD();
+	return strrchr(str, (int)ch);
+}
+
+SIZE_T CDECL msvcrt__mbsspn(LPCSTR str, LPCSTR set) {
+	HOST_CONTEXT_GUARD();
+	return strspn(str, set);
+}
+
+SIZE_T CDECL msvcrt__mbscspn(LPCSTR str, LPCSTR set) {
+	HOST_CONTEXT_GUARD();
+	return strcspn(str, set);
+}
+
+LPSTR CDECL msvcrt__mbspbrk(LPCSTR str, LPCSTR set) {
+	HOST_CONTEXT_GUARD();
+	return strpbrk(str, set);
+}
+
+LPSTR CDECL msvcrt__mbstok(LPSTR str, LPCSTR delim) {
+	HOST_CONTEXT_GUARD();
+	return strtok(str, delim);
+}
+
+SIZE_T CDECL msvcrt_strcspn(LPCSTR str, LPCSTR reject) {
+	HOST_CONTEXT_GUARD();
+	return strcspn(str, reject);
+}
+
+LPSTR CDECL msvcrt_strpbrk(LPCSTR str, LPCSTR accept) {
+	HOST_CONTEXT_GUARD();
+	return strpbrk(str, accept);
+}
+
+LPSTR CDECL msvcrt_strstr(LPCSTR str, LPCSTR sub) {
+	HOST_CONTEXT_GUARD();
+	return strstr(str, sub);
+}
+
+LPSTR CDECL msvcrt_strncat(LPSTR dest, LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return strncat(dest, src, count);
+}
+
+LPSTR CDECL msvcrt_strtok(LPSTR str, LPCSTR delim) {
+	HOST_CONTEXT_GUARD();
+	return strtok(str, delim);
+}
+
+ULONG CDECL msvcrt_strtoul(LPCSTR str, GUEST_PTR *end, int base) {
+	HOST_CONTEXT_GUARD();
+	char *localEnd = NULL;
+	unsigned long value = strtoul(str, &localEnd, base);
+	if (value > 0xFFFFFFFFul) {
+		errno = ERANGE;
+		value = 0xFFFFFFFFul;
+	}
+	if (end) {
+		*end = toGuestPtr(localEnd);
+	}
+	return (ULONG)value;
+}
+
+void *CDECL msvcrt_memmove(void *dest, const void *src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	return memmove(dest, src, count);
+}
+
+void *CDECL msvcrt_bsearch(const void *key, const void *base, SIZE_T num, SIZE_T width, MSVCRT_COMPARE_FN compare) {
+	HOST_CONTEXT_GUARD();
+	const char *lo = base;
+	while (num) {
+		SIZE_T half = num / 2;
+		const char *mid = lo + half * width;
+		int cmp = call_MSVCRT_COMPARE_FN(compare, key, mid);
+		if (cmp == 0) {
+			return (void *)mid;
+		}
+		if (cmp < 0) {
+			num = half;
+		} else {
+			lo = mid + width;
+			num -= half + 1;
+		}
+	}
+	return NULL;
+}
+
+static SIZE_T wideLength(LPCWSTR str) {
+	SIZE_T n = 0;
+	while (str[n]) {
+		n++;
+	}
+	return n;
+}
+
+LPWSTR CDECL msvcrt_wcscpy(LPWSTR dest, LPCWSTR src) {
+	HOST_CONTEXT_GUARD();
+	memcpy(dest, src, (wideLength(src) + 1) * sizeof(WCHAR));
+	return dest;
+}
+
+LPWSTR CDECL msvcrt_wcscat(LPWSTR dest, LPCWSTR src) {
+	HOST_CONTEXT_GUARD();
+	memcpy(dest + wideLength(dest), src, (wideLength(src) + 1) * sizeof(WCHAR));
+	return dest;
+}
+
+// Only the C locale is implemented, so a byte at or above 0x80 is an invalid sequence.
+int CDECL msvcrt_mbtowc(LPWSTR dest, LPCSTR src, SIZE_T count) {
+	HOST_CONTEXT_GUARD();
+	if (!src) {
+		return 0;
+	}
+	if (count == 0) {
+		return -1;
+	}
+	unsigned char ch = (unsigned char)*src;
+	if (ch >= 0x80) {
+		errno = EILSEQ;
+		return -1;
+	}
+	if (dest) {
+		*dest = ch;
+	}
+	return ch ? 1 : 0;
+}
+
+// The MS CRT's realloc keeps the same 4-byte slack as malloc.
+void *CDECL msvcrt_realloc(void *ptr, SIZE_T size) {
+	HOST_CONTEXT_GUARD();
+#ifdef WIBO_GUEST64
+	return realloc(ptr, size + 4);
+#else
+	return wibo_heap_guestRealloc(ptr, size + 4);
+#endif
+}
+
+// Same linear congruential generator as the MS CRT, so seeded sequences match.
+static unsigned int g_randState = 1;
+
+void CDECL msvcrt_srand(unsigned int seed) {
+	HOST_CONTEXT_GUARD();
+	g_randState = seed;
+}
+
+int CDECL msvcrt_rand(void) {
+	HOST_CONTEXT_GUARD();
+	g_randState = g_randState * 214013u + 2531011u;
+	return (int)((g_randState >> 16) & 0x7fff);
+}
+
+// MSVC emits a call to _ftol to truncate ST(0) to a 64-bit integer. The x87
+// control word is switched to round-toward-zero only for the store, then restored.
+LONGLONG CDECL msvcrt__ftol(void) {
+	HOST_CONTEXT_GUARD();
+	LONGLONG result;
+	unsigned short savedCw;
+	unsigned short truncCw;
+	__asm__ volatile("fnstcw %[saved]\n\t"
+					 "movzwl %[saved], %%eax\n\t"
+					 "orl $0xc00, %%eax\n\t"
+					 "movw %%ax, %[trunc]\n\t"
+					 "fldcw %[trunc]\n\t"
+					 "fistpll %[res]\n\t"
+					 "fldcw %[saved]\n\t"
+					 : [res] "=m"(result), [saved] "=m"(savedCw), [trunc] "=m"(truncCw)
+					 :
+					 : "eax", "cc");
+	return result;
+}
+
+int *CDECL msvcrt___doserrno(void) {
+	HOST_CONTEXT_GUARD();
+	return &g_doserrno;
+}
+
+// Tracked in software only: changing the host x87/SSE control word would also change wibo's own FP behaviour.
+static unsigned int g_fpControl = 0x9001f;
+
+unsigned int CDECL msvcrt__controlfp(unsigned int newValue, unsigned int mask) {
+	HOST_CONTEXT_GUARD();
+	unsigned int old = g_fpControl;
+	if (mask)
+		g_fpControl = (old & ~mask) | (newValue & mask);
+	return old;
+}
+
+// Copies [from, to) into dst, or an empty string if dst is NULL/empty. MS writes
+// "" for absent components rather than leaving the buffer untouched.
+static void copyPathPart(char *dst, const char *from, const char *to) {
+	if (!dst) {
+		return;
+	}
+	size_t n = (size_t)(to - from);
+	memcpy(dst, from, n);
+	dst[n] = '\0';
+}
+
+static bool isPathSeparator(char c) {
+	return c == '\\' || c == '/';
+}
+
+void CDECL msvcrt__splitpath(const char *path, char *drive, char *dir, char *fname, char *ext) {
+	HOST_CONTEXT_GUARD();
+	const char *end = path + strlen(path);
+	const char *driveEnd = path;
+	if (path[0] && path[1] == ':') {
+		driveEnd = path + 2;
+	}
+	const char *dirEnd = driveEnd;
+	for (const char *p = driveEnd; p < end; p++) {
+		if (isPathSeparator(*p)) {
+			dirEnd = p + 1;
+		}
+	}
+	const char *dot = NULL;
+	for (const char *p = dirEnd; p < end; p++) {
+		if (*p == '.') {
+			dot = p;
+		}
+	}
+	const char *nameEnd = dot ? dot : end;
+	copyPathPart(drive, path, driveEnd);
+	copyPathPart(dir, driveEnd, dirEnd);
+	copyPathPart(fname, dirEnd, nameEnd);
+	copyPathPart(ext, nameEnd, end);
+}
+
+void CDECL msvcrt__makepath(char *path, const char *drive, const char *dir, const char *fname, const char *ext) {
+	HOST_CONTEXT_GUARD();
+	char *out = path;
+	if (drive && drive[0]) {
+		*out++ = drive[0];
+		*out++ = ':';
+	}
+	if (dir && dir[0]) {
+		size_t n = strlen(dir);
+		memcpy(out, dir, n);
+		out += n;
+		if (!isPathSeparator(out[-1])) {
+			*out++ = '\\';
+		}
+	}
+	if (fname) {
+		size_t n = strlen(fname);
+		memcpy(out, fname, n);
+		out += n;
+	}
+	if (ext && ext[0]) {
+		if (ext[0] != '.') {
+			*out++ = '.';
+		}
+		size_t n = strlen(ext);
+		memcpy(out, ext, n);
+		out += n;
+	}
+	*out = '\0';
+}
+
+// MS fds 0-2 are the host's standard descriptors and the rest are plain host
+// descriptors, so the fd layer forwards directly. Host errno reaches the guest
+// through the errno sync in the thunks.
+int CDECL msvcrt__read(int fd, void *buf, unsigned int count) {
+	HOST_CONTEXT_GUARD();
+	return (int)read(fd, buf, count);
+}
+
+int CDECL msvcrt__write(int fd, const void *buf, unsigned int count) {
+	HOST_CONTEXT_GUARD();
+	return (int)write(fd, buf, count);
+}
+
+int CDECL msvcrt__close(int fd) {
+	HOST_CONTEXT_GUARD();
+	return close(fd);
+}
+
+LONG CDECL msvcrt__lseek(int fd, LONG offset, int origin) {
+	HOST_CONTEXT_GUARD();
+	return (LONG)lseek(fd, offset, origin);
+}
+
+LONG CDECL msvcrt__tell(int fd) {
+	HOST_CONTEXT_GUARD();
+	return (LONG)lseek(fd, 0, SEEK_CUR);
+}
+
+int CDECL msvcrt__isatty(int fd) {
+	HOST_CONTEXT_GUARD();
+	return isatty(fd);
+}
+
+int CDECL msvcrt__dup(int fd) {
+	HOST_CONTEXT_GUARD();
+	return dup(fd);
+}
+
+int CDECL msvcrt__dup2(int fd, int fd2) {
+	HOST_CONTEXT_GUARD();
+	return dup2(fd, fd2);
+}
+
+int CDECL msvcrt__chsize(int fd, LONG size) {
+	HOST_CONTEXT_GUARD();
+	return ftruncate(fd, size);
+}
+
+LONG CDECL msvcrt__filelength(int fd) {
+	HOST_CONTEXT_GUARD();
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		return -1;
+	}
+	return (LONG)st.st_size;
+}
+
+// MS _O_* values. Text/binary and the share flags have no effect on Linux.
+#define MS_O_RDWR 0x0002
+#define MS_O_APPEND 0x0008
+#define MS_O_CREAT 0x0100
+#define MS_O_TRUNC 0x0200
+#define MS_O_EXCL 0x0400
+#define MS_S_IWRITE 0x0080
+
+static int openMsFlags(LPCSTR filename, int flags, int mode) {
+	int hostFlags = 0;
+	switch (flags & 3) {
+	case 0:
+		hostFlags = O_RDONLY;
+		break;
+	case 1:
+		hostFlags = O_WRONLY;
+		break;
+	default:
+		hostFlags = O_RDWR;
+		break;
+	}
+	if (flags & MS_O_APPEND) {
+		hostFlags |= O_APPEND;
+	}
+	if (flags & MS_O_CREAT) {
+		hostFlags |= O_CREAT;
+	}
+	if (flags & MS_O_TRUNC) {
+		hostFlags |= O_TRUNC;
+	}
+	if (flags & MS_O_EXCL) {
+		hostFlags |= O_EXCL;
+	}
+	char *path = files_pathFromWindows(filename);
+	int fd = open(path, hostFlags, (mode & MS_S_IWRITE) ? 0644 : 0444);
+	free(path);
+	return fd;
+}
+
+int CDECL_VARARG msvcrt__open(LPCSTR filename, int flags, ...) {
+	HOST_CONTEXT_GUARD();
+	int mode = 0;
+	if (flags & MS_O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	return openMsFlags(filename, flags, mode);
+}
+
+// Share modes are not enforced on Linux.
+int CDECL_VARARG msvcrt__sopen(LPCSTR filename, int flags, int shflag, ...) {
+	HOST_CONTEXT_GUARD();
+	(void)shflag;
+	int mode = 0;
+	if (flags & MS_O_CREAT) {
+		va_list ap;
+		va_start(ap, shflag);
+		mode = va_arg(ap, int);
+		va_end(ap);
+	}
+	return openMsFlags(filename, flags, mode);
+}
+
+int CDECL msvcrt__access(LPCSTR filename, int mode) {
+	HOST_CONTEXT_GUARD();
+	char *path = files_pathFromWindows(filename);
+	int rc = access(path, mode);
+	free(path);
+	return rc;
+}
+
+int CDECL msvcrt__unlink(LPCSTR filename) {
+	HOST_CONTEXT_GUARD();
+	char *path = files_pathFromWindows(filename);
+	int rc = unlink(path);
+	free(path);
+	return rc;
+}
+
+int CDECL msvcrt__chdir(LPCSTR dirname) {
+	HOST_CONTEXT_GUARD();
+	char *path = files_pathFromWindows(dirname);
+	int rc = chdir(path);
+	free(path);
+	return rc;
+}
+
+int CDECL msvcrt__mkdir(LPCSTR dirname) {
+	HOST_CONTEXT_GUARD();
+	char *path = files_pathFromWindows(dirname);
+	int rc = mkdir(path, 0777);
+	free(path);
+	return rc;
+}
+
+int CDECL msvcrt__rmdir(LPCSTR dirname) {
+	HOST_CONTEXT_GUARD();
+	char *path = files_pathFromWindows(dirname);
+	int rc = rmdir(path);
+	free(path);
+	return rc;
+}
+
+// A NULL buffer asks for a malloc'd result, as in MS _getcwd.
+char *CDECL msvcrt__getcwd(char *buf, int size) {
+	HOST_CONTEXT_GUARD();
+	char host[PATH_MAX];
+	if (!getcwd(host, sizeof host)) {
+		return NULL;
+	}
+	char *win = files_pathToWindows(host);
+	size_t need = strlen(win) + 1;
+	if (!buf) {
+		buf = msvcrt_malloc(size > 0 ? (SIZE_T)size : need);
+		if (!buf) {
+			free(win);
+			return NULL;
+		}
+	} else if ((size_t)size < need) {
+		free(win);
+		errno = ERANGE;
+		return NULL;
+	}
+	memcpy(buf, win, need);
+	free(win);
+	return buf;
+}
+
+// MS _mktemp: replaces the trailing "XXXXXX" with a name that does not exist yet.
+char *CDECL msvcrt__mktemp(char *tmpl) {
+	HOST_CONTEXT_GUARD();
+	static const char kChars[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+	static unsigned int g_tempCounter;
+	size_t len = strlen(tmpl);
+	if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+		errno = EINVAL;
+		return NULL;
+	}
+	char *digits = tmpl + len - 6;
+	for (int attempt = 0; attempt < 1000; attempt++) {
+		unsigned int v = (unsigned int)getpid() * 2654435761u + g_tempCounter++;
+		for (int i = 0; i < 6; i++) {
+			digits[i] = kChars[v % (sizeof kChars - 1)];
+			v /= sizeof kChars - 1;
+		}
+		char *path = files_pathFromWindows(tmpl);
+		int exists = access(path, F_OK) == 0;
+		free(path);
+		if (!exists) {
+			return tmpl;
+		}
+	}
+	tmpl[0] = '\0';
+	errno = EEXIST;
+	return NULL;
+}
+
+// Collapses "." and ".." in an absolute '/'-separated host path.
+static char *lexicalNormalize(const char *abs) {
+	size_t len = strlen(abs);
+	char *out = malloc(len + 2);
+	size_t outLen = 0;
+	const char *p = abs;
+	while (*p) {
+		while (*p == '/') {
+			p++;
+		}
+		if (!*p) {
+			break;
+		}
+		const char *end = p;
+		while (*end && *end != '/') {
+			end++;
+		}
+		size_t n = (size_t)(end - p);
+		if (n == 2 && p[0] == '.' && p[1] == '.') {
+			while (outLen && out[outLen - 1] != '/') {
+				outLen--;
+			}
+			if (outLen) {
+				outLen--;
+			}
+		} else if (!(n == 1 && p[0] == '.')) {
+			out[outLen++] = '/';
+			memcpy(out + outLen, p, n);
+			outLen += n;
+		}
+		p = end;
+	}
+	if (!outLen) {
+		out[outLen++] = '/';
+	}
+	out[outLen] = '\0';
+	return out;
+}
+
+char *CDECL msvcrt__fullpath(char *absPath, LPCSTR relPath, SIZE_T maxLength) {
+	HOST_CONTEXT_GUARD();
+	char *host = files_pathFromWindows(relPath && *relPath ? relPath : ".");
+	char *joined;
+	if (host[0] == '/') {
+		joined = strdup(host);
+	} else {
+		char cwd[PATH_MAX];
+		if (!getcwd(cwd, sizeof cwd)) {
+			free(host);
+			return NULL;
+		}
+		joined = malloc(strlen(cwd) + strlen(host) + 2);
+		sprintf(joined, "%s/%s", cwd, host);
+	}
+	free(host);
+	char *norm = lexicalNormalize(joined);
+	free(joined);
+	char *win = files_pathToWindows(norm);
+	free(norm);
+	size_t winLen = strlen(win);
+	char *dst = absPath;
+	if (!dst) {
+		dst = msvcrt_malloc(winLen + 1);
+	} else if (winLen >= maxLength) {
+		free(win);
+		errno = ERANGE;
+		return NULL;
+	}
+	memcpy(dst, win, winLen + 1);
+	free(win);
+	return dst;
+}
+
+// Writes the first match into pathbuf, or an empty string when nothing matches.
+void CDECL msvcrt__searchenv(LPCSTR file, LPCSTR varname, LPSTR pathbuf) {
+	HOST_CONTEXT_GUARD();
+	pathbuf[0] = '\0';
+	const char *dirs = getenv(varname);
+	if (!dirs) {
+		return;
+	}
+	char *dup = strdup(dirs);
+	for (char *dir = strtok(dup, ";"); dir; dir = strtok(NULL, ";")) {
+		size_t len = strlen(dir) + strlen(file) + 2;
+		char *candidate = malloc(len);
+		sprintf(candidate, "%s\\%s", dir, file);
+		char *host = files_pathFromWindows(candidate);
+		bool found = access(host, F_OK) == 0;
+		free(host);
+		if (found && strlen(candidate) < 260) {
+			strcpy(pathbuf, candidate);
+			free(candidate);
+			break;
+		}
+		free(candidate);
+	}
+	free(dup);
+}
+
+// Returns a guest-heap name that does not exist yet, or NULL.
+char *CDECL msvcrt__tempnam(LPCSTR dir, LPCSTR prefix) {
+	HOST_CONTEXT_GUARD();
+	const char *useDir = dir ? dir : ".";
+	const char *usePrefix = prefix ? prefix : "";
+	for (int attempt = 0; attempt < 1000; attempt++) {
+		char name[300];
+		snprintf(name, sizeof name, "%s\\%.5s%x", useDir, usePrefix, rand() & 0xffff);
+		char *host = files_pathFromWindows(name);
+		bool exists = access(host, F_OK) == 0;
+		free(host);
+		if (!exists) {
+			size_t len = strlen(name);
+			char *out = msvcrt_malloc(len + 1);
+			memcpy(out, name, len + 1);
+			return out;
+		}
+	}
+	errno = EEXIST;
+	return NULL;
+}
+
+// wibo exposes only the C: drive, so other drives fail with EACCES.
+int CDECL msvcrt__chdrive(int drive) {
+	HOST_CONTEXT_GUARD();
+	if (drive == 3 || drive == 'C' || drive == 'c') {
+		return 0;
+	}
+	errno = EACCES;
+	return -1;
+}
+
+// The Pentium FDIV workaround patch point; this CPU path never needs it.
+int CDECL msvcrt__adj_fdiv_r(void) {
+	return 0;
+}
+
+void CDECL msvcrt__purecall(void) {
+	HOST_CONTEXT_GUARD();
+	msvcrt__amsg_exit(6025);
+}
+
+LPSTR CDECL msvcrt__ultoa(ULONG value, LPSTR str, int radix) {
+	HOST_CONTEXT_GUARD();
+	static const char kDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+	if (radix < 2 || radix > 36) {
+		errno = EINVAL;
+		return NULL;
+	}
+	char tmp[33];
+	size_t n = 0;
+	do {
+		tmp[n++] = kDigits[value % (unsigned)radix];
+		value /= (unsigned)radix;
+	} while (value);
+	for (size_t i = 0; i < n; i++) {
+		str[i] = tmp[n - 1 - i];
+	}
+	str[n] = '\0';
+	return str;
+}
+
+void CDECL msvcrt__tzset(void) {
+	HOST_CONTEXT_GUARD();
+	tzset();
+}
+
+// _exit skips the _onexit table, unlike exit.
+void CDECL msvcrt__exit(int code) {
+	HOST_CONTEXT_GUARD();
+	kernel32_exitInternal((DWORD)code);
+}
+
+LONG CDECL msvcrt_time(LONG *out) {
+	HOST_CONTEXT_GUARD();
+	LONG now = (LONG)time(NULL);
+	if (out) {
+		*out = now;
+	}
+	return now;
+}
+
+LPSTR CDECL msvcrt_ctime(const LONG *t) {
+	HOST_CONTEXT_GUARD();
+	time_t v = (time_t)*t;
+	const char *text = ctime(&v);
+#ifdef WIBO_GUEST64
+	return (LPSTR)text;
+#else
+	static __thread char *t_text;
+	refillGuestSlot(&t_text, text);
+	return t_text;
+#endif
+}
+
+// Matches the MS struct _timeb layout: 32-bit time, millisecond count, zone in
+// minutes west of UTC, and a DST flag.
+typedef struct {
+	LONG time;
+	unsigned short millitm;
+	short timezone;
+	short dstflag;
+} MsTimeb;
+
+void CDECL msvcrt__ftime(void *tb) {
+	HOST_CONTEXT_GUARD();
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	time_t sec = ts.tv_sec;
+	struct tm local;
+	localtime_r(&sec, &local);
+	MsTimeb *out = tb;
+	out->time = (LONG)sec;
+	out->millitm = (unsigned short)(ts.tv_nsec / 1000000);
+	out->timezone = (short)(-(local.tm_gmtoff / 60));
+	out->dstflag = local.tm_isdst > 0;
+}
+
+LPSTR CDECL msvcrt__strdate(LPSTR buf) {
+	HOST_CONTEXT_GUARD();
+	time_t now = time(NULL);
+	struct tm local;
+	localtime_r(&now, &local);
+	strftime(buf, 9, "%m/%d/%y", &local);
+	return buf;
+}
+
+LPSTR CDECL msvcrt__strtime(LPSTR buf) {
+	HOST_CONTEXT_GUARD();
+	time_t now = time(NULL);
+	struct tm local;
+	localtime_r(&now, &local);
+	strftime(buf, 9, "%H:%M:%S", &local);
+	return buf;
+}
+
+// Matches the MS struct _stat layout (36 bytes) used by _stat and _fstat.
+typedef struct {
+	unsigned int dev;
+	unsigned short ino;
+	unsigned short mode;
+	short nlink;
+	short uid;
+	short gid;
+	unsigned int rdev;
+	LONG size;
+	LONG atime;
+	LONG mtime;
+	LONG ctime;
+} MsStat;
+
+static void fillMsStat(MsStat *out, const struct stat *st) {
+	out->dev = (unsigned int)st->st_dev;
+	out->ino = (unsigned short)st->st_ino;
+	out->mode = (unsigned short)st->st_mode;
+	out->nlink = (short)st->st_nlink;
+	out->uid = (short)st->st_uid;
+	out->gid = (short)st->st_gid;
+	out->rdev = (unsigned int)st->st_rdev;
+	out->size = (LONG)st->st_size;
+	out->atime = (LONG)st->st_atime;
+	out->mtime = (LONG)st->st_mtime;
+	out->ctime = (LONG)st->st_ctime;
+}
+
+int CDECL msvcrt__stat(LPCSTR path, void *buf) {
+	HOST_CONTEXT_GUARD();
+	char *host = files_pathFromWindows(path);
+	struct stat st;
+	int ret = stat(host, &st);
+	free(host);
+	if (ret == 0) {
+		fillMsStat(buf, &st);
+	}
+	return ret;
+}
+
+int CDECL msvcrt__fstat(int fd, void *buf) {
+	HOST_CONTEXT_GUARD();
+	struct stat st;
+	int ret = fstat(fd, &st);
+	if (ret == 0) {
+		fillMsStat(buf, &st);
+	}
+	return ret;
+}
+
+// Matches the MS struct _finddata_t layout (280 bytes).
+typedef struct {
+	unsigned int attrib;
+	LONG timeCreate;
+	LONG timeAccess;
+	LONG timeWrite;
+	unsigned int size;
+	char name[260];
+} MsFinddata;
+
+#define MSVCRT_FIND_SLOTS 32
+
+typedef struct {
+	DIR *dir;
+	char *dirPath;
+	char *pattern;
+} FindSlot;
+
+static FindSlot g_findSlots[MSVCRT_FIND_SLOTS];
+static pthread_mutex_t g_findLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void closeFindSlot(int slot) {
+	closedir(g_findSlots[slot].dir);
+	free(g_findSlots[slot].dirPath);
+	free(g_findSlots[slot].pattern);
+	g_findSlots[slot].dir = NULL;
+}
+
+// Caller holds g_findLock.
+static int findNextLocked(int slot, MsFinddata *out) {
+	FindSlot *s = &g_findSlots[slot];
+	struct dirent *ent;
+	while ((ent = readdir(s->dir))) {
+		if (fnmatch(s->pattern, ent->d_name, 0) != 0) {
+			continue;
+		}
+		memset(out, 0, sizeof *out);
+		strncpy(out->name, ent->d_name, sizeof out->name - 1);
+		out->attrib = 0x20;
+		size_t pathLen = strlen(s->dirPath) + strlen(ent->d_name) + 2;
+		char *full = malloc(pathLen);
+		sprintf(full, "%s/%s", s->dirPath, ent->d_name);
+		struct stat st;
+		if (stat(full, &st) == 0) {
+			out->attrib = S_ISDIR(st.st_mode) ? 0x10 : 0x20;
+			if (!(st.st_mode & S_IWUSR)) {
+				out->attrib |= 0x01;
+			}
+			out->timeCreate = (LONG)st.st_ctime;
+			out->timeAccess = (LONG)st.st_atime;
+			out->timeWrite = (LONG)st.st_mtime;
+			out->size = (unsigned int)st.st_size;
+		}
+		free(full);
+		return 0;
+	}
+	errno = ENOENT;
+	return -1;
+}
+
+LONG CDECL msvcrt__findfirst(LPCSTR spec, void *out) {
+	HOST_CONTEXT_GUARD();
+	char *host = files_pathFromWindows(spec);
+	char *slash = strrchr(host, '/');
+	char *dirPath;
+	char *pattern;
+	if (!slash) {
+		dirPath = strdup(".");
+		pattern = strdup(host);
+	} else {
+		dirPath = slash == host ? strdup("/") : strndup(host, (size_t)(slash - host));
+		pattern = strdup(slash + 1);
+	}
+	free(host);
+	DIR *dir = opendir(dirPath);
+	if (!dir) {
+		free(dirPath);
+		free(pattern);
+		errno = ENOENT;
+		return -1;
+	}
+	pthread_mutex_lock(&g_findLock);
+	int slot = 0;
+	while (slot < MSVCRT_FIND_SLOTS && g_findSlots[slot].dir) {
+		slot++;
+	}
+	if (slot == MSVCRT_FIND_SLOTS) {
+		pthread_mutex_unlock(&g_findLock);
+		closedir(dir);
+		free(dirPath);
+		free(pattern);
+		errno = EMFILE;
+		return -1;
+	}
+	g_findSlots[slot].dir = dir;
+	g_findSlots[slot].dirPath = dirPath;
+	g_findSlots[slot].pattern = pattern;
+	if (findNextLocked(slot, out) != 0) {
+		closeFindSlot(slot);
+		pthread_mutex_unlock(&g_findLock);
+		return -1;
+	}
+	pthread_mutex_unlock(&g_findLock);
+	return slot;
+}
+
+int CDECL msvcrt__findnext(LONG handle, void *out) {
+	HOST_CONTEXT_GUARD();
+	pthread_mutex_lock(&g_findLock);
+	int ret = -1;
+	if (handle >= 0 && handle < MSVCRT_FIND_SLOTS && g_findSlots[handle].dir) {
+		ret = findNextLocked((int)handle, out);
+	} else {
+		errno = EINVAL;
+	}
+	pthread_mutex_unlock(&g_findLock);
+	return ret;
+}
+
+int CDECL msvcrt__findclose(LONG handle) {
+	HOST_CONTEXT_GUARD();
+	pthread_mutex_lock(&g_findLock);
+	int ret = -1;
+	if (handle >= 0 && handle < MSVCRT_FIND_SLOTS && g_findSlots[handle].dir) {
+		closeFindSlot((int)handle);
+		ret = 0;
+	} else {
+		errno = EINVAL;
+	}
+	pthread_mutex_unlock(&g_findLock);
+	return ret;
+}
+
+#define MS_P_WAIT 0
+#define MS_P_NOWAIT 1
+#define MS_P_OVERLAY 2
+#define MS_P_NOWAITO 3
+#define MS_P_DETACH 4
+
+// Joins argv the way the MS CRT spawn does: only arguments containing blanks are wrapped in quotes, and embedded
+// quotes are passed through untouched (LIB.EXE relies on pre-quoted arguments).
+static char *buildSpawnCommandLine(size_t argc, const GUEST_PTR *argv) {
+	size_t cap = 1;
+	for (size_t i = 0; i < argc; i++) {
+		cap += strlen(fromGuestPtr(argv[i])) + 3;
+	}
+	char *out = malloc(cap);
+	size_t len = 0;
+	for (size_t i = 0; i < argc; i++) {
+		if (i) {
+			out[len++] = ' ';
+		}
+		const char *s = fromGuestPtr(argv[i]);
+		bool quote = *s == '\0' || strpbrk(s, " \t") != NULL;
+		size_t n = strlen(s);
+		if (quote) {
+			out[len++] = '"';
+		}
+		memcpy(out + len, s, n);
+		len += n;
+		if (quote) {
+			out[len++] = '"';
+		}
+	}
+	out[len] = '\0';
+	return out;
+}
+
+static int spawnCommon(int mode, LPCSTR cmdname, const GUEST_PTR *argv, bool searchPath) {
+	if (mode < MS_P_WAIT || mode > MS_P_DETACH || !argv || !argv[0]) {
+		errno = EINVAL;
+		return -1;
+	}
+	size_t argc = 0;
+	while (argv[argc]) {
+		argc++;
+	}
+	char *cmdline = buildSpawnCommandLine(argc, argv);
+	DEBUG_LOG("_spawn mode=%d cmd=%s cmdline=[%s]\n", mode, cmdname ? cmdname : "(null)", cmdline);
+	STARTUPINFOA si;
+	memset(&si, 0, sizeof si);
+	si.cb = sizeof si;
+	PROCESS_INFORMATION pi;
+	memset(&pi, 0, sizeof pi);
+	BOOL ok = CreateProcessA(searchPath ? NULL : cmdname, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+	free(cmdline);
+	if (!ok) {
+		errno = ENOENT;
+		return -1;
+	}
+	CloseHandle(pi.hThread);
+	if (mode == MS_P_NOWAIT || mode == MS_P_NOWAITO || mode == MS_P_DETACH) {
+		return (int)(intptr_t)pi.hProcess;
+	}
+	WaitForSingleObject(pi.hProcess, INFINITE);
+	DWORD code = 0;
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hProcess);
+	if (mode == MS_P_OVERLAY) {
+		msvcrt__exit((int)code);
+	}
+	return (int)code;
+}
+
+int CDECL msvcrt__spawnv(int mode, LPCSTR cmdname, const GUEST_PTR *argv) {
+	HOST_CONTEXT_GUARD();
+	return spawnCommon(mode, cmdname, argv, false);
+}
+
+int CDECL msvcrt__spawnvp(int mode, LPCSTR cmdname, const GUEST_PTR *argv) {
+	HOST_CONTEXT_GUARD();
+	return spawnCommon(mode, cmdname, argv, true);
 }
 
 ModuleStub lib_msvcrt = {

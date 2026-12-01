@@ -2218,7 +2218,7 @@ static long probeRecordSize(const char *spelling) {
 static void usage(FILE *f) {
     fprintf(f,
             "usage: gentramp --dll NAME --headers H... --arch x86|x86_64 --out-asm FILE --out-hdr FILE\n"
-            "                [--guest-abi default|win64] [-I DIR]... [-D MACRO]... [--cc COMPILER]\n");
+            "                [--out-def FILE] [--guest-abi default|win64] [-I DIR]... [-D MACRO]... [--cc COMPILER]\n");
 }
 
 static void sortSigs(Sig *arr, size_t n) {
@@ -2250,6 +2250,7 @@ int main(int argc, char **argv) {
     const char *archName = NULL;
     const char *outAsm = NULL;
     const char *outHdr = NULL;
+    const char *outDef = NULL;
     const char *cc = "cc";
     StrList headers = {0, 0, 0};
     StrList incs = {0, 0, 0};
@@ -2274,6 +2275,8 @@ int main(int argc, char **argv) {
             outAsm = argv[++i];
         } else if (!strcmp(a, "--out-hdr") && i + 1 < argc) {
             outHdr = argv[++i];
+        } else if (!strcmp(a, "--out-def") && i + 1 < argc) {
+            outDef = argv[++i];
         } else if (!strcmp(a, "--cc") && i + 1 < argc) {
             cc = argv[++i];
         } else if (!strcmp(a, "-I") && i + 1 < argc) {
@@ -2342,5 +2345,25 @@ int main(int argc, char **argv) {
     emitHeader(&hdrOut, g_funcs, g_nfuncs, g_tds, g_ntds, g_vars, g_nvars);
     writeFile(outAsm, &asmOut);
     writeFile(outHdr, &hdrOut);
+    if (outDef) {
+        // Import-library input: exports are listed by their Win32 names, data symbols tagged DATA.
+        Buf defOut = {0, 0, 0};
+        bprintf(&defOut, "LIBRARY %s.dll\nEXPORTS\n", dll);
+        for (size_t i = 0; i < g_nfuncs; i++)
+            bprintf(&defOut, "    %s\n", g_funcs[i].xname);
+        for (size_t i = 0; i < g_nvars; i++)
+            bprintf(&defOut, "    %s DATA\n", g_vars[i].xname);
+        // C++ mangled names cannot be C identifiers, so they are aliased here; msvcrtResolveByName maps them at runtime.
+        static const struct {
+            const char *dll, *mangled, *target;
+        } kDefAliases[] = {
+            {"msvcrt", "??2@YAPAXI@Z", "operator_new"},
+            {"msvcrt", "??3@YAXPAX@Z", "operator_delete"},
+        };
+        for (size_t i = 0; i < sizeof kDefAliases / sizeof kDefAliases[0]; i++)
+            if (!strcmp(dll, kDefAliases[i].dll))
+                bprintf(&defOut, "    \"%s\" = %s\n", kDefAliases[i].mangled, kDefAliases[i].target);
+        writeFile(outDef, &defOut);
+    }
     return 0;
 }
