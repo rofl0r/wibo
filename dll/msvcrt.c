@@ -2450,6 +2450,93 @@ int CDECL msvcrt___C_specific_handler(void *record, void *frame, void *context, 
 #endif
 }
 
+#if !defined(WIBO_GUEST64)
+// The EH3 registration R, as MSVC's __try/__except code links it into fs:[0]: {prev, handler, scopetable, trylevel}.
+// Filters, __except bodies and __finally bodies run with EBP = R + 16. The compiler's __$SEHRec$ block sits below R:
+// R-8 holds the esp that a landing restores, and R-4 holds the EXCEPTION_POINTERS* that filters read.
+enum {
+	kEh3EbpBias = 16,
+	kEh3ScopeTableOffset = 8,
+	kEh3TryLevelOffset = 12,
+	kEh3SavedEspOffset = -8,
+	kEh3ExceptionPointersOffset = -4,
+};
+
+// Scope table entries are indexed by trylevel. A FilterFunc of 0 marks a __finally scope.
+typedef struct {
+	int32_t EnclosingLevel;
+	uint32_t FilterFunc;
+	uint32_t HandlerFunc;
+} WiboEh3ScopeEntry;
+
+// Search pass: trylevel is followed outward until a filter returns EXCEPTION_EXECUTE_HANDLER. A filter returning
+// EXCEPTION_CONTINUE_EXECUTION resumes in place. The unwind then runs the __finally scopes between trylevel and the
+// matched scope, and the landing is returned as a context change. Finally blocks of callee frames are not run.
+static int eh3Handler(EXCEPTION_RECORD *record, uint32_t frame, CONTEXT *ctx) {
+	if (record->ExceptionFlags & EXCEPTION_UNWINDING) {
+		return ExceptionContinueSearch;
+	}
+	const WiboEh3ScopeEntry *table =
+		(const WiboEh3ScopeEntry *)(uintptr_t)*(const uint32_t *)(uintptr_t)(frame + kEh3ScopeTableOffset);
+	int32_t *tryLevel = (int32_t *)(uintptr_t)(frame + kEh3TryLevelOffset);
+	uint32_t ebp = frame + kEh3EbpBias;
+	*(GUEST_PTR *)(uintptr_t)(frame + kEh3ExceptionPointersOffset) = kernel32_guestExceptionPointers(record);
+
+	int32_t start = *tryLevel;
+	int32_t target = -1;
+	for (int32_t level = start; level != -1; level = table[level].EnclosingLevel) {
+		if (!table[level].FilterFunc) {
+			continue;
+		}
+		LONG result = call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)table[level].FilterFunc, ebp);
+		if (result == EXCEPTION_CONTINUE_EXECUTION) {
+			return ExceptionContinueExecution;
+		}
+		if (result == EXCEPTION_EXECUTE_HANDLER) {
+			target = level;
+			break;
+		}
+	}
+	if (target < 0) {
+		return ExceptionContinueSearch;
+	}
+
+	for (int32_t level = start; level != target; level = table[level].EnclosingLevel) {
+		if (table[level].FilterFunc) {
+			continue;
+		}
+		// Each finally runs with trylevel at its own enclosing scope, so a fault inside it searches outward from there.
+		*tryLevel = table[level].EnclosingLevel;
+		call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)table[level].HandlerFunc, ebp);
+	}
+
+	*tryLevel = table[target].EnclosingLevel;
+	ctx->Eip = table[target].HandlerFunc;
+	ctx->Ebp = ebp;
+	ctx->Esp = *(const uint32_t *)(uintptr_t)(frame + kEh3SavedEspOffset);
+	// Frames above this registration are abandoned by the landing.
+	currentThreadTeb->Tib.ExceptionList = frame;
+	return ExceptionContinueExecution;
+}
+#endif
+
+int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void *dispatch) {
+	HOST_CONTEXT_GUARD();
+#if defined(WIBO_GUEST64)
+	(void)record;
+	(void)frame;
+	(void)context;
+	(void)dispatch;
+	return ExceptionContinueSearch;
+#else
+	(void)dispatch;
+	if (!context) {
+		return ExceptionContinueSearch;
+	}
+	return eh3Handler(record, (uint32_t)(uintptr_t)frame, context);
+#endif
+}
+
 int CDECL msvcrt____mb_cur_max_func(void) {
 	HOST_CONTEXT_GUARD();
 	return MB_CUR_MAX;

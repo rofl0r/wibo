@@ -6,6 +6,8 @@
 typedef void(_CC_CDECL *MSVCRT_PVFV)(void);
 typedef int(_CC_CDECL *MSVCRT_COMPARE_FN)(const void *, const void *);
 typedef void(_CC_CDECL *MSVCRT_SIGHANDLER)(int);
+// SEH filter, handler and finally bodies: prologue-less code addressing locals as [ebp-N]; see docs/unwinding.md.
+typedef int(_CC_CDECL _CC_FRAME *MSVCRT_FRAME_FN)(unsigned int frame);
 
 // Msvcrt subset shared by wibo64 (PE32+ guests) and wibo32 (PE32 guests).
 // Export names are these identifiers with the "msvcrt_" prefix stripped. FILE*
@@ -207,6 +209,7 @@ void CDECL msvcrt__lock(int locknum);
 void CDECL msvcrt__unlock(int locknum);
 void CDECL msvcrt___setusermatherr(void *handler);
 int CDECL msvcrt___C_specific_handler(void *record, void *frame, void *context, void *dispatch);
+int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void *dispatch);
 int CDECL msvcrt____mb_cur_max_func(void);
 unsigned int CDECL msvcrt____lc_codepage_func(void);
 int *CDECL msvcrt__errno(void);

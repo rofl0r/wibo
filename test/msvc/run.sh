@@ -44,13 +44,14 @@ for lib in kernel32 msvcrt; do
 done
 
 tool CL.EXE /nologo /c entry.c
+python3 "$src/make_except_list.py" except_list.obj
 
 fail=0
 for c in test_*.c; do
 	name=${c%.c}
 	tool CL.EXE /nologo /c "$c"
 	tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
-		"$name.obj" entry.obj msvcrt.lib kernel32.lib
+		"$name.obj" entry.obj except_list.obj msvcrt.lib kernel32.lib
 	if "$wibo" "./$name.exe"; then
 		echo "[  OK  ] msvc.$name"
 	else

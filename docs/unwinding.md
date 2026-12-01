@@ -130,6 +130,53 @@ Landing paths:
 - Nested unwinds, exit unwinds and non-`ContinueSearch` handler results are
   fatal.
 
+### MSVC structured exceptions (`_except_handler3`, PE32)
+
+MS `CL` emits `__try`/`__except`/`__finally` as an EH3 registration on the
+guest stack, linked into `fs:[0]`:
+
+```
+R+0   prev            (EBP-16 when R = EBP-16)
+R+4   __except_handler3
+R+8   scope table
+R+12  trylevel        (-1 when no __try is active)
+R-4   EXCEPTION_POINTERS*  (written by the handler, read by filters)
+R-8   saved esp        (restored by a landing)
+```
+
+Filters, `__except` bodies and `__finally` bodies run with `EBP = R + 16`.
+The scope table is indexed by trylevel and holds `{EnclosingLevel, FilterFunc,
+HandlerFunc}`; `FilterFunc == 0` marks a `__finally` scope and level -1 ends
+the chain.
+
+- `msvcrt__except_handler3` (`dll/msvcrt.c`) is the export that `LINK` binds
+  to `_except_handler3`. It runs the filters outward from the current
+  trylevel. The first filter that returns `EXCEPTION_EXECUTE_HANDLER` is the
+  target. Its `__finally` scopes run in between, and the landing sets
+  `EIP`, `EBP`, `ESP` and `Tib.ExceptionList`.
+- `EXCEPTION_CONTINUE_EXECUTION` from a filter resumes the faulting
+  instruction with the current context. A filter must change the state that
+  caused the fault, or it loops forever. That is the same on Windows.
+- The EXCEPTION_POINTERS slot is filled before any filter runs. Filters
+  read it through the guest's `GetExceptionCode`/`GetExceptionInformation`
+  inline code. `kernel32_guestExceptionPointers` takes the record, not
+  `TEB.CurrentStackPointer`. Any g2h thunk entered from the host overwrites
+  that TEB field with the guest stack at entry.
+- Filters and handlers run through `call_MSVCRT_FRAME_FN`
+  (`tools/gentramp.c`, `Attrs.frame`), which loads EBP from its first argument.
+
+Limits:
+
+- `__finally` blocks of callee frames (frames between the raise and the
+  registration) are not run. Only the finallies of the registration that
+  handles the exception run. This needs an unwind helper that walks
+  registrations above the handler frame.
+- `RaiseException` only honours a redirected context if it is unchanged
+  (`resumeRaisedException`). A filter that changes the context on a
+  `RaiseException` record cannot resume there.
+- Only 32-bit guests use this path. The 64-bit `__C_specific_handler` is a
+  separate implementation, and the MS frame-call thunks for it are untested.
+
 ## Win64 guests (PE32+, wibo64 on x86_64)
 
 ### Function tables
@@ -211,9 +258,9 @@ personality and is not implemented. MinGW output does not exercise it.
 
 ## Not yet implemented
 
-- MSVC C++ exceptions (`_CxxThrowException`, `__CxxFrameHandler`/`3`,
-  `_except_handler3`). The MSVC 6.0 toolchain also needs `__dllonexit`,
-  `_XcptFilter` and mspdb60 before `CL.EXE` runs under wibo32.
+- MSVC C++ exceptions (`_CxxThrowException`, `__CxxFrameHandler`/`3`).
+  `_XcptFilter` is also missing.
+- `__finally` blocks of callee frames under `_except_handler3` (see above).
 - Exit unwinds and collided unwinds on either guest bitness.
 
 ## Verification

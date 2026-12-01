@@ -190,6 +190,15 @@ __attribute__((no_stack_protector)) static bool dispatchGuestRegistrations(TEB *
 	return continued;
 }
 
+// The EXCEPTION_POINTERS for a handler's record, in guest memory. record must be the record of a staged frame, which
+// is what walkGuestRegistrations passes. TEB.CurrentStackPointer cannot be used here: the g2h thunk that enters a
+// handler overwrites it with the guest stack at entry.
+GUEST_PTR kernel32_guestExceptionPointers(const EXCEPTION_RECORD *record) {
+	_Static_assert(offsetof(GuestExceptionFrame, record) == 0, "record must be the first member");
+	const GuestExceptionFrame *staged = (const GuestExceptionFrame *)record;
+	return toGuestPtr(&staged->pointers);
+}
+
 // The g2h thunk records the guest's stack at its entry, as the offsets below from TEB.CurrentStackPointer. Its
 // pushes differ by host: the i386 host pushes only EBP, while the x86_64 host pushes EBP, ESI, EDI, and EBX.
 #if defined(__x86_64__)

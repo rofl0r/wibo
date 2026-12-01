@@ -316,6 +316,10 @@ void kernel32_setLastErrorFromErrno(void);
 void kernel32_installFaultHandlers(void);
 // Unwinds guest frames to targetFrame and resumes at targetIp with returnValue in rax. Used by RtlUnwindEx.
 void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue);
+#if !defined(WIBO_GUEST64)
+// EXCEPTION_POINTERS of the staged frame whose record is passed to a guest handler, in guest memory.
+GUEST_PTR kernel32_guestExceptionPointers(const EXCEPTION_RECORD *record);
+#endif
 
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {
 	DEBUG_LOG("exitInternal(%u)\n", exitCode);
