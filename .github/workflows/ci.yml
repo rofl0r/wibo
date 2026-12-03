@@ -108,6 +108,32 @@ jobs:
       - name: Build and run MSVC-linked tests
         run: test/msvc/run.sh "$RUNNER_TEMP/msvc" ./wibo32 build/wibo32-x86_64/generated
 
+  win64-msvc-cxx:
+    name: MSVC 64-bit C++ EH fixture
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build and run fixture with MSVC
+        shell: cmd
+        working-directory: test\msvc
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "OUT=%GITHUB_WORKSPACE%\dist\msvc-win64-cxx"
+          mkdir "%OUT%" || exit /b 1
+          cl /nologo /EHsc /MT /Fo"%OUT%\test_cxx_eh64.obj" /Fe"%OUT%\test_cxx_eh64.exe" test_cxx_eh.cpp || exit /b 1
+          dumpbin /nologo /imports "%OUT%\test_cxx_eh64.exe" > "%OUT%\imports.txt" || exit /b 1
+          type "%OUT%\imports.txt"
+          "%OUT%\test_cxx_eh64.exe" || exit /b 1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: msvc-win64-cxx
+          path: dist/msvc-win64-cxx/
+
   build-macos:
     name: Build macOS ${{ matrix.display }}
     runs-on: ${{ matrix.os }}
