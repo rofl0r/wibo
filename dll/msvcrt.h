@@ -6,6 +6,8 @@
 typedef void(_CC_CDECL *MSVCRT_PVFV)(void);
 typedef int(_CC_CDECL *MSVCRT_COMPARE_FN)(const void *, const void *);
 typedef void(_CC_CDECL *MSVCRT_SIGHANDLER)(int);
+// SIGFPE handlers also receive the floating-point subcode (the _FPE_* value).
+typedef void(_CC_CDECL *MSVCRT_FPE_HANDLER)(int, int);
 // SEH filter, handler and finally bodies: prologue-less code addressing locals as [ebp-N]; see docs/unwinding.md.
 typedef int(_CC_CDECL _CC_FRAME *MSVCRT_FRAME_FN)(unsigned int frame);
 
@@ -235,6 +237,10 @@ void *CDECL msvcrt_localeconv(void);
 LPSTR CDECL msvcrt_setlocale(int category, LPCSTR locale);
 void *CDECL msvcrt_signal(int sig, void *handler);
 int CDECL msvcrt_raise(int sig);
+// Filters for __except(...). They dispatch hardware exceptions to the signal handlers set with signal().
+int CDECL msvcrt__XcptFilter(NTSTATUS ex, void *ptr);
+int CDECL msvcrt___CppXcptFilter(NTSTATUS ex, void *ptr);
+void **CDECL msvcrt___pxcptinfoptrs(void);
 LPSTR CDECL msvcrt_getenv(LPCSTR name);
 int CDECL msvcrt__putenv(LPCSTR envstring);
 int CDECL msvcrt__wputenv(LPCWSTR envstring);

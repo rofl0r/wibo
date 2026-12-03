@@ -1946,6 +1946,18 @@ static const int kMsSignals[] = {2, 4, 8, 11, 15, 21, 22};
 #define MSVCRT_SIG_ABRT 22
 #define MSVCRT_SIG_DFL ((MSVCRT_SIGHANDLER)NULL)
 #define MSVCRT_SIG_IGN ((MSVCRT_SIGHANDLER)1)
+#define MSVCRT_SIG_ILL 4
+#define MSVCRT_SIG_FPE 8
+#define MSVCRT_SIG_SEGV 11
+// _FPE_* subcodes from the MS FLOAT.H, passed to SIGFPE handlers.
+#define MSVCRT_FPE_INVALID 0x81
+#define MSVCRT_FPE_DENORMAL 0x82
+#define MSVCRT_FPE_ZERODIVIDE 0x83
+#define MSVCRT_FPE_OVERFLOW 0x84
+#define MSVCRT_FPE_UNDERFLOW 0x85
+#define MSVCRT_FPE_INEXACT 0x86
+#define MSVCRT_FPE_STACKOVERFLOW 0x8a
+#define MSVCRT_FPE_EXPLICITGEN 0x8c
 
 static MSVCRT_SIGHANDLER g_sigHandlers[MSVCRT_SIGNAL_COUNT];
 
@@ -1966,11 +1978,16 @@ _Noreturn static void terminateDefault(void) {
 }
 
 // Handlers are reset to SIG_DFL before being invoked, as the MS CRT does, so a
-// handler that re-raises terminates.
-static void invokeHandler(int slot, int sig) {
+// handler that re-raises terminates. SIGFPE handlers also receive the _FPE_*
+// subcode.
+static void invokeHandler(int slot, int sig, int subcode) {
 	MSVCRT_SIGHANDLER handler = g_sigHandlers[slot];
 	g_sigHandlers[slot] = MSVCRT_SIG_DFL;
-	call_MSVCRT_SIGHANDLER(handler, sig);
+	if (sig == MSVCRT_SIG_FPE) {
+		call_MSVCRT_FPE_HANDLER((MSVCRT_FPE_HANDLER)(void *)handler, sig, subcode);
+	} else {
+		call_MSVCRT_SIGHANDLER(handler, sig);
+	}
 }
 
 void CDECL msvcrt_abort(void) {
@@ -1978,7 +1995,7 @@ void CDECL msvcrt_abort(void) {
 	int slot = sigSlot(MSVCRT_SIG_ABRT);
 	MSVCRT_SIGHANDLER handler = g_sigHandlers[slot];
 	if (handler != MSVCRT_SIG_DFL && handler != MSVCRT_SIG_IGN) {
-		invokeHandler(slot, MSVCRT_SIG_ABRT);
+		invokeHandler(slot, MSVCRT_SIG_ABRT, 0);
 	}
 	terminateDefault();
 }
@@ -1997,7 +2014,7 @@ int CDECL msvcrt_raise(int sig) {
 	if (handler == MSVCRT_SIG_DFL) {
 		terminateDefault();
 	}
-	invokeHandler(slot, sig);
+	invokeHandler(slot, sig, sig == MSVCRT_SIG_FPE ? MSVCRT_FPE_EXPLICITGEN : 0);
 	return 0;
 }
 
@@ -3017,6 +3034,110 @@ void *CDECL msvcrt_signal(int sig, void *handler) {
 	MSVCRT_SIGHANDLER previous = g_sigHandlers[slot];
 	g_sigHandlers[slot] = (MSVCRT_SIGHANDLER)handler;
 	return (void *)previous;
+}
+
+// __pxcptinfoptrs() returns the address of a per-thread EXCEPTION_POINTERS*
+// cell. While a signal handler runs, the cell holds the faulting record.
+static __thread GUEST_PTR *t_xcptInfoCell;
+// Used only if the per-thread cell cannot be allocated.
+static GUEST_PTR g_xcptInfoFallback;
+
+static GUEST_PTR *xcptInfoCell(void) {
+	if (!t_xcptInfoCell) {
+		GUEST_PTR *cell = wibo_heap_guestMalloc(sizeof *cell);
+		if (!cell) {
+			return &g_xcptInfoFallback;
+		}
+		*cell = GUEST_NULL;
+		t_xcptInfoCell = cell;
+	}
+	return t_xcptInfoCell;
+}
+
+// Unknown floating-point statuses map to _FPE_INVALID, as in the MS CRT.
+static int fpeSubcode(NTSTATUS code) {
+	switch (code) {
+	case STATUS_FLOAT_DENORMAL_OPERAND:
+		return MSVCRT_FPE_DENORMAL;
+	case STATUS_FLOAT_DIVIDE_BY_ZERO:
+		return MSVCRT_FPE_ZERODIVIDE;
+	case STATUS_FLOAT_INEXACT_RESULT:
+		return MSVCRT_FPE_INEXACT;
+	case STATUS_FLOAT_OVERFLOW:
+		return MSVCRT_FPE_OVERFLOW;
+	case STATUS_FLOAT_STACK_CHECK:
+		return MSVCRT_FPE_STACKOVERFLOW;
+	case STATUS_FLOAT_UNDERFLOW:
+		return MSVCRT_FPE_UNDERFLOW;
+	default:
+		return MSVCRT_FPE_INVALID;
+	}
+}
+
+static int dispatchSignal(EXCEPTION_POINTERS *ep, int sig, int subcode) {
+	int slot = sigSlot(sig);
+	MSVCRT_SIGHANDLER handler = g_sigHandlers[slot];
+	if (handler == MSVCRT_SIG_DFL) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	if (handler == MSVCRT_SIG_IGN) {
+		// Resuming after an ignored access violation or illegal instruction
+		// faults again on the same instruction, so those are passed on. Wine
+		// resumes in both cases.
+		return sig == MSVCRT_SIG_FPE ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+	}
+	GUEST_PTR *cell = xcptInfoCell();
+	GUEST_PTR saved = *cell;
+	*cell = toGuestPtr(ep);
+	invokeHandler(slot, sig, subcode);
+	*cell = saved;
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static int xcptFilter(void *ptr) {
+	EXCEPTION_POINTERS *ep = ptr;
+	if (!ep || !ep->ExceptionRecord) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const EXCEPTION_RECORD *record = fromGuestPtr(ep->ExceptionRecord);
+	NTSTATUS code = (NTSTATUS)record->ExceptionCode;
+	switch (code) {
+	case STATUS_ACCESS_VIOLATION:
+		return dispatchSignal(ep, MSVCRT_SIG_SEGV, 0);
+	case STATUS_ILLEGAL_INSTRUCTION:
+	case STATUS_PRIVILEGED_INSTRUCTION:
+		return dispatchSignal(ep, MSVCRT_SIG_ILL, 0);
+	case STATUS_FLOAT_DENORMAL_OPERAND:
+	case STATUS_FLOAT_DIVIDE_BY_ZERO:
+	case STATUS_FLOAT_INEXACT_RESULT:
+	case STATUS_FLOAT_INVALID_OPERATION:
+	case STATUS_FLOAT_OVERFLOW:
+	case STATUS_FLOAT_STACK_CHECK:
+	case STATUS_FLOAT_UNDERFLOW:
+		return dispatchSignal(ep, MSVCRT_SIG_FPE, fpeSubcode(code));
+	default:
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+}
+
+int CDECL msvcrt__XcptFilter(NTSTATUS ex, void *ptr) {
+	HOST_CONTEXT_GUARD();
+	(void)ex;
+	return xcptFilter(ptr);
+}
+
+// C++ exceptions pass through; hardware faults are dispatched to signal handlers.
+int CDECL msvcrt___CppXcptFilter(NTSTATUS ex, void *ptr) {
+	HOST_CONTEXT_GUARD();
+	if ((uint32_t)ex == kCxxExceptionCode) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	return xcptFilter(ptr);
+}
+
+void **CDECL msvcrt___pxcptinfoptrs(void) {
+	HOST_CONTEXT_GUARD();
+	return (void **)xcptInfoCell();
 }
 
 static bool isCtypeInput(int ch) {

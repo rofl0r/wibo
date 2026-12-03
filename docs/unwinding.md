@@ -176,9 +176,11 @@ Limits:
 - `RaiseException` only honours a redirected context if it is unchanged
   (`resumeRaisedException`). A filter that changes the context on a
   `RaiseException` record cannot resume there.
-- Only 32-bit guests use this path. `eh3Handler` is compiled out under
-  `WIBO_GUEST64`, so the FRAME thunks in `tools/gentramp.c` (`emitThunk64`)
-  have no caller and are untested.
+- Only 32-bit guests use this path. `eh3Handler` and its FRAME call sites
+  in `dll/msvcrt.c` sit under `#if !defined(WIBO_GUEST64)`, so the FRAME
+  thunks in `tools/gentramp.c` (`emitThunk64`) are generated but never
+  called. The guard arrived with EH3 in `83f478b`. wibo64 runs PE32+ guests
+  only, so there is no PE32 SEH path to reach.
 
 ### MSVC C++ exceptions (`__CxxFrameHandler`, PE32)
 
@@ -218,6 +220,25 @@ Limits:
   not demangled.
 - Code compiled with `/O2` (`nIPMapEntries != 0`) is not supported.
 - SEH `__except` frames are skipped during the C++ search.
+
+### Signal-based filters (`_XcptFilter`, `__CppXcptFilter`, PE32)
+
+`_XcptFilter(code, ptrs)` is what the MS CRT filter calls for a fault. It
+maps the NTSTATUS to a signal (AV to SIGSEGV, `STATUS_FLOAT_*` to SIGFPE
+with an `_FPE_*` subcode, illegal and privileged instructions to SIGILL)
+and runs the handler from `signal()`. `__pxcptinfoptrs()` returns the
+per-thread EXCEPTION_POINTERS cell that the handler reads. The cell is
+saved and restored around each dispatch.
+
+Deviations from Wine:
+
+- A SIG_IGN disposition continues execution for SIGFPE and continues the
+  search for SIGSEGV and SIGILL. Wine resumes in every case, which would
+  loop on a faulting instruction.
+- `__CppXcptFilter` returns CONTINUE_SEARCH for the C++ exception code and
+  defers to `_XcptFilter` for everything else. Wine's check looks inverted,
+  so its filter always continues the search. This follows the intended
+  MS semantic, but it is not checked against the MS CRT disassembly.
 
 ## Win64 guests (PE32+, wibo64 on x86_64)
 
@@ -300,8 +321,7 @@ the PE32 MSVC path (see "MSVC C++ exceptions" above).
 
 ## Not yet implemented
 
-- MSVC C++ exceptions on Win64 (`__CxxFrameHandler3`). `_XcptFilter` is also
-  missing.
+- MSVC C++ exceptions on Win64 (`__CxxFrameHandler3`).
 - Exit unwinds and collided unwinds on either guest bitness.
 
 ## Verification
