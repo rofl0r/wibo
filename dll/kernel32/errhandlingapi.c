@@ -1114,6 +1114,15 @@ void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_
 						   void *hookArg) {
 	unwindGuest(targetFrame, landingEsp, 0, hook, hookArg, record, 0);
 }
+
+void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame) {
+	TEB *teb = currentThreadTeb;
+	record->ExceptionFlags |= EXCEPTION_UNWINDING;
+	if (!runUnwindHandlers(teb, (GuestExceptionFrame *)record, (uintptr_t)targetFrame)) {
+		unwindFailed("a handler did not continue the search", targetFrame);
+	}
+	record->ExceptionFlags &= ~EXCEPTION_UNWINDING;
+}
 #endif
 
 // The stack protector reads the canary through %gs on i386, which is not reliable in a signal frame.

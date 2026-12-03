@@ -167,10 +167,12 @@ the chain.
 
 Limits:
 
-- `__finally` blocks of callee frames (frames between the raise and the
-  registration) are not run. Only the finallies of the registration that
-  handles the exception run. This needs an unwind helper that walks
-  registrations above the handler frame.
+- Callee frames (frames between the raise and the handling registration)
+  are unwound in place once the target is chosen. `kernel32_unwindBelow`
+  runs their unwind handlers innermost first, then the target's own
+  `__finally` scopes run. The landing stays `EXCEPTION_CONTINUE_EXECUTION`,
+  because hardware faults arrive on a signal handler and cannot longjmp
+  from there.
 - `RaiseException` only honours a redirected context if it is unchanged
   (`resumeRaisedException`). A filter that changes the context on a
   `RaiseException` record cannot resume there.
@@ -300,7 +302,6 @@ the PE32 MSVC path (see "MSVC C++ exceptions" above).
 
 - MSVC C++ exceptions on Win64 (`__CxxFrameHandler3`). `_XcptFilter` is also
   missing.
-- `__finally` blocks of callee frames under `_except_handler3` (see above).
 - Exit unwinds and collided unwinds on either guest bitness.
 
 ## Verification

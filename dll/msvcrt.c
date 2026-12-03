@@ -2532,17 +2532,38 @@ typedef struct {
 	uint32_t HandlerFunc;
 } WiboEh3ScopeEntry;
 
+// Runs the __finally scopes from the current trylevel outward, stopping before stopLevel. Each finally runs with
+// trylevel at its own enclosing scope, so a fault inside it searches outward from there.
+static void eh3RunFinallies(const WiboEh3ScopeEntry *table, int32_t *tryLevel, uint32_t ebp, int32_t stopLevel) {
+	for (int32_t level = *tryLevel; level != stopLevel; level = table[level].EnclosingLevel) {
+		if (table[level].FilterFunc) {
+			continue;
+		}
+		*tryLevel = table[level].EnclosingLevel;
+		call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)table[level].HandlerFunc, ebp);
+	}
+}
+
+static const WiboEh3ScopeEntry *eh3ScopeTable(uint32_t frame) {
+	return (const WiboEh3ScopeEntry *)(uintptr_t)*(const uint32_t *)(uintptr_t)(frame + kEh3ScopeTableOffset);
+}
+
 // Search pass: trylevel is followed outward until a filter returns EXCEPTION_EXECUTE_HANDLER. A filter returning
 // EXCEPTION_CONTINUE_EXECUTION resumes in place. The unwind then runs the __finally scopes between trylevel and the
-// matched scope, and the landing is returned as a context change. Finally blocks of callee frames are not run.
+// matched scope, and the landing is returned as a context change.
+// Unwind pass: a frame below the target is abandoned, so all of its __finally scopes run. The target's own finallies
+// run in the search pass above, so the target frame is left alone.
 static int eh3Handler(EXCEPTION_RECORD *record, uint32_t frame, CONTEXT *ctx) {
-	if (record->ExceptionFlags & EXCEPTION_UNWINDING) {
-		return ExceptionContinueSearch;
-	}
-	const WiboEh3ScopeEntry *table =
-		(const WiboEh3ScopeEntry *)(uintptr_t)*(const uint32_t *)(uintptr_t)(frame + kEh3ScopeTableOffset);
 	int32_t *tryLevel = (int32_t *)(uintptr_t)(frame + kEh3TryLevelOffset);
 	uint32_t ebp = frame + kEh3EbpBias;
+	if (record->ExceptionFlags & EXCEPTION_UNWINDING) {
+		if (!(record->ExceptionFlags & EXCEPTION_TARGET_UNWIND)) {
+			eh3RunFinallies(eh3ScopeTable(frame), tryLevel, ebp, -1);
+			*tryLevel = -1;
+		}
+		return ExceptionContinueSearch;
+	}
+	const WiboEh3ScopeEntry *table = eh3ScopeTable(frame);
 	*(GUEST_PTR *)(uintptr_t)(frame + kEh3ExceptionPointersOffset) = kernel32_guestExceptionPointers(record);
 
 	int32_t start = *tryLevel;
@@ -2564,14 +2585,9 @@ static int eh3Handler(EXCEPTION_RECORD *record, uint32_t frame, CONTEXT *ctx) {
 		return ExceptionContinueSearch;
 	}
 
-	for (int32_t level = start; level != target; level = table[level].EnclosingLevel) {
-		if (table[level].FilterFunc) {
-			continue;
-		}
-		// Each finally runs with trylevel at its own enclosing scope, so a fault inside it searches outward from there.
-		*tryLevel = table[level].EnclosingLevel;
-		call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)table[level].HandlerFunc, ebp);
-	}
+	// Frames the landing skips unwind first, innermost first, so their finallies run before the target's own scopes.
+	kernel32_unwindBelow(record, frame);
+	eh3RunFinallies(table, tryLevel, ebp, target);
 
 	*tryLevel = table[target].EnclosingLevel;
 	ctx->Eip = table[target].HandlerFunc;

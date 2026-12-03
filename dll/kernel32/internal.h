@@ -324,6 +324,9 @@ typedef uint32_t (*GuestUnwindHook)(void *arg);
 // Like kernel32_unwindTo, but resumes with ESP = landingEsp at the EIP that hook returns (EAX = 0).
 void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,
 						   void *hookArg);
+// Runs the unwind pass over the registrations between the chain head and targetFrame, for a handler that resumes in
+// place with ContinueExecution. record must be the staged record that the search dispatcher passed to the handler.
+void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame);
 #endif
 
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {
