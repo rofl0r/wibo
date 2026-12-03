@@ -800,6 +800,17 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 			(unsigned long long)targetFrame);
 	_exit(1);
 }
+
+void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,
+						   void *hookArg) {
+	(void)landingEsp;
+	(void)record;
+	(void)hook;
+	(void)hookArg;
+	fprintf(stderr, "wibo: C++ exceptions are not supported on this host; cannot unwind to 0x%llx\n",
+			(unsigned long long)targetFrame);
+	_exit(1);
+}
 #else
 // Link records from tools/gentramp.c. Each g2h call pushes one onto the host stack, and TEB.GuestCallFrame chains
 // them innermost first. A record covers the guest stack from guestSp up to boundary, the guest seam of the enclosing
@@ -1008,7 +1019,11 @@ _Noreturn static void unwindFailed(const char *reason, uint64_t targetFrame) {
 //
 // The landing discards the host frames between the caller and the enclosing host-to-guest call, without running their
 // cleanup. A host lock held in that span stays held.
-void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue) {
+// Shared by kernel32_unwindTo and kernel32_unwindToHook. hook, when set, runs after the frames below the target have
+// unwound and before the guest resumes; it returns the EIP to resume at. The C++ throw path uses it to run a catch
+// funclet on the stack the throw left.
+static void unwindGuest(uint64_t targetFrame, uint32_t landingEsp, uint64_t targetIp, GuestUnwindHook hook,
+						void *hookArg, EXCEPTION_RECORD *record, uint64_t returnValue) {
 	TEB *teb = currentThreadTeb;
 	if (!targetFrame) {
 		fprintf(stderr, "wibo: exit unwinds (RtlUnwindEx with a NULL target frame) are not supported\n");
@@ -1063,8 +1078,8 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 
 	GuestLanding state;
 	memset(&state, 0, sizeof(state));
-	state.eip = (uint32_t)targetIp;
-	state.esp = (uint32_t)targetFrame;
+	state.eip = hook ? hook(hookArg) : (uint32_t)targetIp;
+	state.esp = landingEsp;
 	state.ebp = (uint32_t)site.ebp;
 	state.eax = (uint32_t)returnValue;
 	linkGuestRegs(site.link, &state.ebx, &state.esi, &state.edi);
@@ -1089,6 +1104,15 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	}
 	wiboLandGuest32(&state);
 #endif
+}
+
+void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD *record, uint64_t returnValue) {
+	unwindGuest(targetFrame, (uint32_t)targetFrame, targetIp, NULL, NULL, record, returnValue);
+}
+
+void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,
+						   void *hookArg) {
+	unwindGuest(targetFrame, landingEsp, 0, hook, hookArg, record, 0);
 }
 #endif
 

@@ -108,6 +108,7 @@ void *CDECL msvcrt_realloc(void *ptr, SIZE_T size);
 int CDECL msvcrt_rand(void);
 void CDECL msvcrt_srand(unsigned int seed);
 LONGLONG CDECL msvcrt__ftol(void);
+int CDECL msvcrt__atoldbl(void *value, LPSTR str);
 int *CDECL msvcrt___doserrno(void);
 char *CDECL msvcrt__fullpath(char *absPath, LPCSTR relPath, SIZE_T maxLength);
 void CDECL msvcrt__searchenv(LPCSTR file, LPCSTR varname, LPSTR pathbuf);
@@ -221,6 +222,12 @@ void CDECL msvcrt__unlock(int locknum);
 void CDECL msvcrt___setusermatherr(void *handler);
 int CDECL msvcrt___C_specific_handler(void *record, void *frame, void *context, void *dispatch);
 int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void *dispatch);
+// MSVC C++ EH. The export names are __CxxFrameHandler (cdecl) and _CxxThrowException (stdcall, 8 bytes of args).
+int CDECL msvcrt___CxxFrameHandler(void *record, void *frame, void *context, void *dispatch);
+void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo);
+// LINK.EXE imports this for undecorating names. It returns the name undecorated and unchanged; see docs/unwinding.md.
+char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxStringLength, void *pAlloc, void *pFree,
+							 unsigned short flags);
 int CDECL msvcrt____mb_cur_max_func(void);
 unsigned int CDECL msvcrt____lc_codepage_func(void);
 int *CDECL msvcrt__errno(void);

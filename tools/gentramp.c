@@ -2416,15 +2416,18 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < g_nvars; i++)
             bprintf(&defOut, "    %s DATA\n", g_vars[i].xname);
         // C++ mangled names cannot be C identifiers, so they are aliased here; msvcrtResolveByName maps them at runtime.
+        // LIB only accepts these unquoted, and a plain reference resolves only against a non-DATA alias.
         static const struct {
             const char *dll, *mangled, *target;
         } kDefAliases[] = {
             {"msvcrt", "??2@YAPAXI@Z", "operator_new"},
             {"msvcrt", "??3@YAXPAX@Z", "operator_delete"},
+            {"msvcrt", "??_7type_info@@6B@", "type_info_vftable"},
         };
         for (size_t i = 0; i < sizeof kDefAliases / sizeof kDefAliases[0]; i++)
             if (!strcmp(dll, kDefAliases[i].dll))
-                bprintf(&defOut, "    \"%s\" = %s\n", kDefAliases[i].mangled, kDefAliases[i].target);
+                bprintf(&defOut, "    %s = %s\n", kDefAliases[i].mangled, kDefAliases[i].target);
+
         writeFile(outDef, &defOut);
     }
     return 0;

@@ -581,6 +581,9 @@ static int g_mbCurMax = 1;
 static int g_adjustFdiv;
 // Low word of GetVersion() (see dll/kernel32/sysinfoapi.c): major in the low byte, minor in the high byte.
 static unsigned int g_osver = 6 | (2 << 8);
+// Zeroed stand-in for the MS type_info vtable. The import stub is a thunk, so only the address is ever stored
+// (TypeDescriptor.pVFTable); nothing reads through it.
+static uint32_t g_typeInfoVftable[4];
 static int g_mbcp;
 static int g_doserrno;
 
@@ -653,6 +656,9 @@ static void *msvcrtDataByName(const char *name) {
 	}
 	if (strcmp(name, "_osver") == 0) {
 		return &g_osver;
+	}
+	if (strcmp(name, "??_7type_info@@6B@") == 0) {
+		return g_typeInfoVftable;
 	}
 	return NULL;
 }
@@ -2594,6 +2600,297 @@ int CDECL msvcrt__except_handler3(void *record, void *frame, void *context, void
 #endif
 }
 
+// MSVC C++ EH (VC6 layout, /Od). The magic values are shared by both guest widths.
+static const uint32_t kCxxMagic = 0x19930520u;
+static const uint32_t kCxxExceptionCode = 0xE06D7363u;
+
+#if !defined(WIBO_GUEST64)
+// A C++ frame's registration R is {prev, handler, trylevel}, where the handler slot holds a stub
+// `mov eax,FuncInfo; jmp __CxxFrameHandler`. Its funclets run with EBP = R + 12.
+// The layout and the landing rules are in docs/unwinding.md.
+enum {
+	kCxxEbpBias = 12,
+	kCxxTryLevelOffset = 8,
+	kCxxSavedEspOffset = -4,
+	kCxxHandlerReference = 0x8,
+	kCxxMaxChain = 1 << 16,
+};
+
+typedef struct {
+	uint32_t magic;
+	int32_t maxState;
+	uint32_t unwindTable;
+	uint32_t nTryBlocks;
+	uint32_t tryBlockTable;
+	uint32_t nIpMapEntries;
+	uint32_t ipMap;
+	uint32_t ehFlags;
+} WiboCxxFuncInfo;
+
+typedef struct {
+	int32_t toState;
+	uint32_t action;
+} WiboCxxUnwindEntry;
+
+typedef struct {
+	int32_t tryLow;
+	int32_t tryHigh;
+	int32_t catchHigh;
+	int32_t nCatches;
+	uint32_t handlerArray;
+} WiboCxxTryBlock;
+
+typedef struct {
+	uint32_t adjectives;
+	uint32_t pType;
+	int32_t dispCatchObj;
+	uint32_t handler;
+} WiboCxxHandlerType;
+
+typedef struct {
+	uint32_t properties;
+	uint32_t pType;
+	int32_t pmdThis;
+	int32_t pmdVBase;
+	int32_t pmdDisp;
+	int32_t sizeOrOffset;
+	uint32_t copyFunction;
+} WiboCxxCatchableType;
+
+typedef struct {
+	int32_t count;
+	uint32_t types[];
+} WiboCxxCatchableTypeArray;
+
+typedef struct {
+	uint32_t attributes;
+	uint32_t pmfnUnwind;
+	uint32_t pForwardCompat;
+	uint32_t pCatchableTypeArray;
+} WiboCxxThrowInfo;
+
+// The exception being handled, for a bare `throw;`.
+static __thread uint32_t tlsCxxObject;
+static __thread uint32_t tlsCxxThrowInfo;
+
+typedef struct {
+	uint32_t frame;
+	const WiboCxxFuncInfo *fi;
+	const WiboCxxTryBlock *tryBlock;
+	const WiboCxxHandlerType *handler;
+	const WiboCxxCatchableType *catchable; // NULL for catch (...)
+} WiboCxxCatch;
+
+// Returns the FuncInfo of a C++ frame, or NULL for a frame whose handler is not one of these stubs.
+static const WiboCxxFuncInfo *cxxFuncInfo(uint32_t frame) {
+	uint32_t stub = *(const uint32_t *)(uintptr_t)(frame + 4);
+	if (!stub) {
+		return NULL;
+	}
+	const uint8_t *code = (const uint8_t *)(uintptr_t)stub;
+	if (code[0] != 0xB8 || code[5] != 0xE9) {
+		return NULL;
+	}
+	const WiboCxxFuncInfo *fi = (const WiboCxxFuncInfo *)(uintptr_t)*(const uint32_t *)(uintptr_t)(stub + 1);
+	return fi->magic == kCxxMagic ? fi : NULL;
+}
+
+// Runs the destructor actions of the states in [low, high], innermost first. Each action sets trylevel to its
+// toState before it runs, so trylevel ends at the first state outside the range (the enclosing scope).
+static void cxxRunActions(uint32_t frame, const WiboCxxFuncInfo *fi, int32_t low, int32_t high) {
+	int32_t *tryLevel = (int32_t *)(uintptr_t)(frame + kCxxTryLevelOffset);
+	const WiboCxxUnwindEntry *unwind = (const WiboCxxUnwindEntry *)(uintptr_t)fi->unwindTable;
+	uint32_t ebp = frame + kCxxEbpBias;
+	// A well-formed table visits each state once; the bound stops a corrupt one.
+	for (int32_t steps = 0; steps <= fi->maxState; ++steps) {
+		int32_t state = *tryLevel;
+		if (state < low || state > high || state > fi->maxState) {
+			break;
+		}
+		WiboCxxUnwindEntry entry = unwind[state];
+		*tryLevel = entry.toState;
+		if (entry.action) {
+			call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)entry.action, ebp);
+		}
+	}
+}
+
+// catch (...) has no TypeDescriptor and matches anything. Otherwise the match is by type name, which is the only
+// identity the catch table and the throw's CatchableType array share.
+static bool cxxHandlerMatches(const WiboCxxHandlerType *handler, const WiboCxxThrowInfo *ti,
+							  const WiboCxxCatchableType **match) {
+	*match = NULL;
+	if (!handler->pType) {
+		return true;
+	}
+	const char *want = (const char *)(uintptr_t)(handler->pType + 8);
+	const WiboCxxCatchableTypeArray *array =
+		(const WiboCxxCatchableTypeArray *)(uintptr_t)ti->pCatchableTypeArray;
+	for (int32_t i = 0; i < array->count; ++i) {
+		const WiboCxxCatchableType *candidate = (const WiboCxxCatchableType *)(uintptr_t)array->types[i];
+		const char *have = (const char *)(uintptr_t)(candidate->pType + 8);
+		if (strcmp(want, have) == 0) {
+			*match = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+// Search pass: walks the registration chain from the innermost frame and takes the first try block that covers the
+// frame's trylevel and has a matching catch. Inner try blocks come first in each table.
+static bool cxxFindCatch(const WiboCxxThrowInfo *ti, WiboCxxCatch *found) {
+	uint32_t frame = (uint32_t)currentThreadTeb->Tib.ExceptionList;
+	for (int32_t depth = 0; frame != 0 && frame != 0xFFFFFFFFu && depth < kCxxMaxChain; ++depth) {
+		const WiboCxxFuncInfo *fi = cxxFuncInfo(frame);
+		if (fi) {
+			int32_t state = *(const int32_t *)(uintptr_t)(frame + kCxxTryLevelOffset);
+			const WiboCxxTryBlock *tryBlocks = (const WiboCxxTryBlock *)(uintptr_t)fi->tryBlockTable;
+			for (uint32_t i = 0; i < fi->nTryBlocks; ++i) {
+				const WiboCxxTryBlock *tryBlock = &tryBlocks[i];
+				if (state < tryBlock->tryLow || state > tryBlock->tryHigh) {
+					continue;
+				}
+				const WiboCxxHandlerType *handlers = (const WiboCxxHandlerType *)(uintptr_t)tryBlock->handlerArray;
+				for (int32_t j = 0; j < tryBlock->nCatches; ++j) {
+					const WiboCxxCatchableType *catchable;
+					if (cxxHandlerMatches(&handlers[j], ti, &catchable)) {
+						found->frame = frame;
+						found->fi = fi;
+						found->tryBlock = tryBlock;
+						found->handler = &handlers[j];
+						found->catchable = catchable;
+						return true;
+					}
+				}
+			}
+		}
+		frame = *(const uint32_t *)(uintptr_t)frame;
+	}
+	return false;
+}
+
+typedef struct {
+	uint32_t object;
+	WiboCxxCatch catchInfo;
+} WiboCxxLanding;
+
+// Runs as the unwind hook, once the frames below the target have unwound. The object is copied before the
+// destructors run, since it may live in a frame that they reuse. The catch funclet returns the EIP to resume at.
+static uint32_t cxxEnterCatch(void *arg) {
+	const WiboCxxLanding *landing = arg;
+	const WiboCxxCatch *c = &landing->catchInfo;
+	uint32_t frame = c->frame;
+	uint32_t ebp = frame + kCxxEbpBias;
+	const WiboCxxHandlerType *handler = c->handler;
+
+	if (c->catchable && handler->dispCatchObj) {
+		uint32_t dst = ebp + (uint32_t)handler->dispCatchObj;
+		if (handler->adjectives & kCxxHandlerReference) {
+			*(uint32_t *)(uintptr_t)dst = landing->object;
+		} else {
+			memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)landing->object,
+				   (size_t)c->catchable->sizeOrOffset);
+		}
+	}
+	cxxRunActions(frame, c->fi, c->tryBlock->tryLow, c->tryBlock->tryHigh);
+	currentThreadTeb->Tib.ExceptionList = frame;
+	return (uint32_t)call_MSVCRT_FRAME_FN((MSVCRT_FRAME_FN)(uintptr_t)handler->handler, ebp);
+}
+#endif
+
+int CDECL msvcrt___CxxFrameHandler(void *record, void *frame, void *context, void *dispatch) {
+	HOST_CONTEXT_GUARD();
+#if defined(WIBO_GUEST64)
+	(void)record;
+	(void)frame;
+	(void)context;
+	(void)dispatch;
+	return ExceptionContinueSearch;
+#else
+	(void)context;
+	(void)dispatch;
+	// Frames below the target only unwind. The search was already done by _CxxThrowException.
+	if (!(((const EXCEPTION_RECORD *)record)->ExceptionFlags & EXCEPTION_UNWINDING)) {
+		return ExceptionContinueSearch;
+	}
+	uint32_t r = (uint32_t)(uintptr_t)frame;
+	const WiboCxxFuncInfo *fi = cxxFuncInfo(r);
+	if (fi) {
+		cxxRunActions(r, fi, 0, fi->maxState);
+	}
+	return ExceptionContinueSearch;
+#endif
+}
+
+void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo) {
+	HOST_CONTEXT_GUARD();
+#if defined(WIBO_GUEST64)
+	(void)object;
+	(void)throwInfo;
+	ULONG_PTR args[3] = {kCxxMagic, 0, 0};
+	RaiseException(kCxxExceptionCode, EXCEPTION_NONCONTINUABLE, 3, args);
+	abort();
+#else
+	uint32_t obj = (uint32_t)(uintptr_t)object;
+	uint32_t ti = (uint32_t)(uintptr_t)throwInfo;
+	if (!ti) {
+		obj = tlsCxxObject;
+		ti = tlsCxxThrowInfo;
+		if (!ti) {
+			fprintf(stderr, "wibo: throw; with no exception being handled\n");
+			abort();
+		}
+	}
+	tlsCxxObject = obj;
+	tlsCxxThrowInfo = ti;
+
+	WiboCxxLanding landing;
+	landing.object = obj;
+	if (cxxFindCatch((const WiboCxxThrowInfo *)(uintptr_t)ti, &landing.catchInfo)) {
+		uint32_t landingEsp = *(const uint32_t *)(uintptr_t)(landing.catchInfo.frame + kCxxSavedEspOffset);
+		EXCEPTION_RECORD record;
+		memset(&record, 0, sizeof(record));
+		record.ExceptionCode = kCxxExceptionCode;
+		record.NumberParameters = 3;
+		record.ExceptionInformation[0] = kCxxMagic;
+		record.ExceptionInformation[1] = obj;
+		record.ExceptionInformation[2] = ti;
+		kernel32_unwindToHook(landingEsp, landing.catchInfo.frame, &record, cxxEnterCatch, &landing);
+		abort();
+	}
+	ULONG_PTR args[3] = {kCxxMagic, obj, ti};
+	RaiseException(kCxxExceptionCode, EXCEPTION_NONCONTINUABLE, 3, args);
+	abort();
+#endif
+}
+
+char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxStringLength, void *pAlloc, void *pFree,
+							 unsigned short flags) {
+	HOST_CONTEXT_GUARD();
+	(void)pAlloc;
+	(void)pFree;
+	(void)flags;
+	size_t len = strlen(name);
+	if (!outputString) {
+		outputString = msvcrt_malloc(len + 1);
+		if (!outputString) {
+			return NULL;
+		}
+		maxStringLength = (int)len + 1;
+	}
+	if (maxStringLength <= 0) {
+		return outputString;
+	}
+	size_t copy = (size_t)maxStringLength - 1;
+	if (len > copy) {
+		len = copy;
+	}
+	memcpy(outputString, name, len);
+	outputString[len] = '\0';
+	return outputString;
+}
+
 int CDECL msvcrt____mb_cur_max_func(void) {
 	HOST_CONTEXT_GUARD();
 	return MB_CUR_MAX;
@@ -3065,6 +3362,18 @@ LONGLONG CDECL msvcrt__ftol(void) {
 					 :
 					 : "eax", "cc");
 	return result;
+}
+
+// CL calls _atoldbl to convert floating literals into its own x87 extended-precision
+// format (10 bytes, stored in a 12-byte _LDBL12). Returns _OVERFLOW (3) or _UNDERFLOW (4) on range errors.
+int CDECL msvcrt__atoldbl(void *value, LPSTR str) {
+	HOST_CONTEXT_GUARD();
+	errno = 0;
+	long double ld = strtold(str, NULL);
+	memcpy(value, &ld, 10);
+	if (errno == ERANGE)
+		return (ld == 0.0L) ? 4 : 3;
+	return 0;
 }
 
 int *CDECL msvcrt___doserrno(void) {

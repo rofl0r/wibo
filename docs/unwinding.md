@@ -178,6 +178,45 @@ Limits:
   `WIBO_GUEST64`, so the FRAME thunks in `tools/gentramp.c` (`emitThunk64`)
   have no caller and are untested.
 
+### MSVC C++ exceptions (`__CxxFrameHandler`, PE32)
+
+`CL /GX` registers each function that has objects with destructors or a
+`try` block with `__CxxFrameHandler`, which is exported as
+`msvcrt___CxxFrameHandler`. Without `/GX` CL emits no registration, so
+destructors do not run during a throw. Every C++ fixture must be built with
+`/GX`.
+
+The VC6 x86 layout, as CL emits it:
+
+- Registration R is linked into `fs:[0]`. Its `handler` slot points to a stub
+  that loads `EAX = FuncInfo` and jumps to the handler. The handler is
+  `msvcrt___CxxFrameHandler`.
+- `FuncInfo` holds the unwind table (`{toState, action}` pairs, where the
+  action is a destructor funclet run with `EBP = R + 12`) and the try-block
+  table. Each try block lists its catch handlers, `{adjectives, type,
+  dispCatchObj, handler}`. The catch funclet returns the continuation EIP in
+  `EAX`.
+- `_CxxThrowException@8(object, ThrowInfo)` (exported as
+  `msvcrt__CxxThrowException`) walks the registrations for a catch whose type
+  name matches the ThrowInfo's catchable types. Matching is by name, not by
+  pointer. When a catch matches, `kernel32_unwindToHook` runs the destructors
+  of the frames being unwound (through `EXCEPTION_UNWINDING`), then the
+  `GuestUnwindHook` copies the object into the catch variable, sets the
+  trylevel to the enclosing try, and lands in the catch funclet.
+- With no match, the throw raises `0xE06D7363` as a noncontinuable exception.
+- `??2`, `??3` and `??_7type_info@@6B@` are resolved as aliases of
+  `operator new`, `operator delete` and a zeroed `type_info` vftable. The
+  `??_7` alias is only a stand-in, so `typeid` and `dynamic_cast` do not work.
+
+Limits:
+
+- Catch variables are copied bitwise. Copy constructors are not called.
+- Base-class pointer adjustments (`PMD`) are ignored.
+- `__unDName` returns the mangled name verbatim, so `type_info::name` is
+  not demangled.
+- Code compiled with `/O2` (`nIPMapEntries != 0`) is not supported.
+- SEH `__except` frames are skipped during the C++ search.
+
 ## Win64 guests (PE32+, wibo64 on x86_64)
 
 ### Function tables
@@ -254,13 +293,13 @@ lands in the target frame.
 - `RtlCaptureContext` captures the callee-saved registers from the
   `GuestCallRecord`. Volatile registers are zero.
 
-MSVC C++ EH (`__CxxFrameHandler3`, `_CxxThrowException`) uses a different
-personality and is not implemented. MinGW output does not exercise it.
+MSVC C++ EH on Win64 is not implemented. MinGW output does not exercise
+the PE32 MSVC path (see "MSVC C++ exceptions" above).
 
 ## Not yet implemented
 
-- MSVC C++ exceptions (`_CxxThrowException`, `__CxxFrameHandler`/`3`).
-  `_XcptFilter` is also missing.
+- MSVC C++ exceptions on Win64 (`__CxxFrameHandler3`). `_XcptFilter` is also
+  missing.
 - `__finally` blocks of callee frames under `_except_handler3` (see above).
 - Exit unwinds and collided unwinds on either guest bitness.
 

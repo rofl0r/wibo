@@ -36,7 +36,7 @@ INCLUDE=$(winpath "$msvc/Include")
 export LIB
 LIB=$(winpath "$work")
 
-cp "$src"/entry.c "$src"/test_*.c "$work"/
+cp "$src"/entry.c "$src"/test_*.c "$src"/test_*.cpp "$work"/
 cd "$work"
 
 for lib in kernel32 msvcrt; do
@@ -47,9 +47,12 @@ tool CL.EXE /nologo /c entry.c
 python3 "$src/make_except_list.py" except_list.obj
 
 fail=0
-for c in test_*.c; do
-	name=${c%.c}
-	tool CL.EXE /nologo /c "$c"
+for c in test_*.c test_*.cpp; do
+	name=${c%.*}
+	case $c in
+	*.cpp) tool CL.EXE /nologo /GX /c "$c" ;;
+	*) tool CL.EXE /nologo /c "$c" ;;
+	esac
 	tool LINK.EXE /nologo /NODEFAULTLIB /ENTRY:entry "/OUT:$name.exe" \
 		"$name.obj" entry.obj except_list.obj msvcrt.lib kernel32.lib
 	if "$wibo" "./$name.exe"; then

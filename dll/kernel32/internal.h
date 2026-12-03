@@ -319,6 +319,11 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 #if !defined(WIBO_GUEST64)
 // EXCEPTION_POINTERS of the staged frame whose record is passed to a guest handler, in guest memory.
 GUEST_PTR kernel32_guestExceptionPointers(const EXCEPTION_RECORD *record);
+// Runs on the guest stack after the frames below a target have unwound. Returns the EIP to resume at.
+typedef uint32_t (*GuestUnwindHook)(void *arg);
+// Like kernel32_unwindTo, but resumes with ESP = landingEsp at the EIP that hook returns (EAX = 0).
+void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_RECORD *record, GuestUnwindHook hook,
+						   void *hookArg);
 #endif
 
 _Noreturn static inline void kernel32_exitInternal(DWORD exitCode) {
