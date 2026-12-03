@@ -299,6 +299,20 @@ walk starts from the innermost `GuestCallRecord`'s return context, and
 - Exit unwinds (NULL target) are fatal. `EXCEPTION_COLLIDED_UNWIND` is not
   handled.
 - `XMM` and `MXCSR` are not restored on resume.
+- MSVC C++ rethrow through an inner `try` whose `catch` does not match
+  (`testMismatchThroughInnerTry` in `test/msvc/test_cxx_eh.cpp`) is not yet
+  handled. The MS CRT's rethrow from its cleanup landing is not matched by
+  the outer `catch`, so the exception ends unhandled (abort, exit code 3).
+  Only the MSVC CI artifact reproduces it; the MinGW fixture does not.
+
+### MSVC C++ unwinds (Win64, `STATUS_UNWIND_CONSOLIDATE`)
+
+When the MS CRT unwinds to a catch funclet, `RtlUnwindEx` raises
+`STATUS_UNWIND_CONSOLIDATE` (0x80000029) with `ExceptionInformation[0]` set to
+a consolidate callback and `[1]` to its argument block. After the unwind
+reaches the target frame, the callback runs and its return value is the RIP
+to resume at, matching Wine's `signal_x86_64.c`. `kernel32_unwindTo` drops the
+abandoned call records, runs the callback, and resumes at the returned context.
 
 ### C++ exceptions (MinGW libgcc, Win64)
 

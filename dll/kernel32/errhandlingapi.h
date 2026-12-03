@@ -15,6 +15,10 @@ typedef struct {
 
 typedef GUEST_PTR PEXCEPTION_RECORD;
 
+// Callback of a STATUS_UNWIND_CONSOLIDATE record (ExceptionInformation[0]). RtlUnwindEx runs it on the target frame,
+// and its return value is the address to resume at.
+typedef PVOID(_CC_CDECL *UnwindConsolidateProc)(EXCEPTION_RECORD *record);
+
 // i386 CONTEXT layout (winnt.h). Only the 32-bit guest path reads or writes it.
 #define CONTEXT_i386 0x00010000
 #define CONTEXT_CONTROL (CONTEXT_i386 | 0x1)

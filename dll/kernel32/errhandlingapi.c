@@ -7,6 +7,7 @@
 #include "internal.h"
 #include "kernel32.h"
 #include "kernel32_trampolines.h"
+#include "modules.h"
 #include "types.h"
 #include "winnt.h"
 
@@ -586,7 +587,8 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 		if ((info.handlerFlags & wanted) && info.languageHandler) {
 			WiboDispatcherContext dispatch;
 			memset(&dispatch, 0, sizeof(dispatch));
-			dispatch.ControlPc = controlPc;
+			// Windows hands handlers the return address for caller frames; the lookup above uses rip-1.
+			dispatch.ControlPc = frame.rip;
 			dispatch.ImageBase = imageBase;
 			dispatch.FunctionEntry = hasFunction ? &function : NULL;
 			dispatch.EstablisherFrame = info.establisherFrame;
@@ -786,6 +788,14 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	walk.targetIp = targetIp;
 	walk.returnValue = returnValue;
 	if (guestUnwindFrom(&walk, &start, true, rec->prev) == GuestWalkTargetReached) {
+		// The MS CRT unwinds with STATUS_UNWIND_CONSOLIDATE to run catch funclets. Its callback runs the catch
+		// on the target frame and returns the address to resume at. The callback runs on the host stack below
+		// the abandoned frames, so its own stack use cannot clobber them, and the record stays readable above it.
+		if (record->ExceptionCode == (DWORD)STATUS_UNWIND_CONSOLIDATE && record->NumberParameters >= 1) {
+			dropAbandonedGuestCallRecords(walk.landing.Rsp);
+			UnwindConsolidateProc callback = (UnwindConsolidateProc)(uintptr_t)record->ExceptionInformation[0];
+			walk.landing.Rip = (uint64_t)(uintptr_t)call_UnwindConsolidateProc(callback, record);
+		}
 		resumeAtContext64(&walk.landing);
 	}
 	fprintf(stderr, "wibo: RtlUnwindEx could not unwind to frame 0x%llx\n", (unsigned long long)targetFrame);
@@ -1198,7 +1208,9 @@ void WINAPI RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD 
 	EXCEPTION_RECORD record;
 	memset(&record, 0, sizeof(record));
 	record.ExceptionCode = dwExceptionCode;
-	record.ExceptionFlags = dwExceptionFlags;
+	// Only EXCEPTION_NONCONTINUABLE is caller-settable. A rethrow copies the unwind bits of the record it
+	// came from, and passing them on would make the search pass take the unwind path.
+	record.ExceptionFlags = dwExceptionFlags & EXCEPTION_NONCONTINUABLE;
 #if defined(WIBO_GUEST64)
 	// The return address points into the thunk, so the raise site is the guest return address the thunk recorded.
 	const GuestCallRecord *callRecord = currentThreadTeb->GuestCallFrame;
@@ -1240,6 +1252,17 @@ void WINAPI RtlCaptureContext(PCONTEXT ContextRecord) {
 	fprintf(stderr, "wibo: RtlCaptureContext is not supported on 32-bit guests\n");
 	_exit(1);
 #endif
+}
+
+PVOID WINAPI RtlPcToFileHeader(PVOID PcValue, PVOID *BaseOfImage) {
+	HOST_CONTEXT_GUARD();
+	DEBUG_LOG("RtlPcToFileHeader(%p)\n", PcValue);
+	ModuleInfo *info = wibo_moduleInfoFromAddress(PcValue);
+	PVOID base = info && info->executable ? (PVOID)info->executable->imageBase : NULL;
+	if (BaseOfImage) {
+		*BaseOfImage = base;
+	}
+	return base;
 }
 
 PVOID WINAPI AddVectoredExceptionHandler(ULONG First, PVECTORED_EXCEPTION_HANDLER Handler) {
