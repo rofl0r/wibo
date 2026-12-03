@@ -839,11 +839,16 @@ static bool finalizeSections(Executable *self) {
 	return true;
 }
 
+// Imports are bound once; if protection fails, only finalizeSections is retried on the next call.
+static bool finishImportResolution(Executable *self) {
+	self->importsResolved = true;
+	self->importsResolving = false;
+	return finalizeSections(self);
+}
+
 bool Executable_resolveImports(Executable *self) {
 	if (self->importsResolved || !self->execMapped) {
-		self->importsResolved = true;
-		self->importsResolving = false;
-		return finalizeSections(self);
+		return finishImportResolution(self);
 	}
 	if (self->importsResolving) {
 		return true;
@@ -851,16 +856,12 @@ bool Executable_resolveImports(Executable *self) {
 	self->importsResolving = true;
 
 	if (!self->importDirectoryRVA) {
-		self->importsResolved = true;
-		self->importsResolving = false;
-		return finalizeSections(self);
+		return finishImportResolution(self);
 	}
 
 	PEImportDirectoryEntry *dir = Executable_fromRVA(self, self->importDirectoryRVA);
 	if (!dir) {
-		self->importsResolved = true;
-		self->importsResolving = false;
-		return finalizeSections(self);
+		return finishImportResolution(self);
 	}
 
 	while (dir->name) {
@@ -950,11 +951,5 @@ bool Executable_resolveImports(Executable *self) {
 	// 	}
 	// }
 
-	self->importsResolved = true;
-	self->importsResolving = false;
-	if (!finalizeSections(self)) {
-		self->importsResolved = false;
-		return false;
-	}
-	return true;
+	return finishImportResolution(self);
 }
