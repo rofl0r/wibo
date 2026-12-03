@@ -218,7 +218,9 @@ Limits:
 - Base-class pointer adjustments (`PMD`) are ignored.
 - `__unDName` returns the mangled name verbatim, so `type_info::name` is
   not demangled.
-- Code compiled with `/O2` (`nIPMapEntries != 0`) is not supported.
+- A C++ function whose FuncInfo has an IP-to-state map (`nIPMapEntries != 0`) is not supported.
+  The first throw that reaches it aborts with a message instead of unwinding from the trylevel alone.
+  MS VC 6 `/O2` output in our tests (`CL /GX /O2`) never produced a map, and those programs unwind normally.
 - SEH `__except` frames are skipped during the C++ search.
 
 ### Signal-based filters (`_XcptFilter`, `__CppXcptFilter`, PE32)

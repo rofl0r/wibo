@@ -2725,7 +2725,16 @@ static const WiboCxxFuncInfo *cxxFuncInfo(uint32_t frame) {
 		return NULL;
 	}
 	const WiboCxxFuncInfo *fi = (const WiboCxxFuncInfo *)(uintptr_t)*(const uint32_t *)(uintptr_t)(stub + 1);
-	return fi->magic == kCxxMagic ? fi : NULL;
+	if (fi->magic != kCxxMagic) {
+		return NULL;
+	}
+	// An IP-to-state map means the trylevel stores cannot be trusted alone. Unwinding without it would
+	// silently skip or repeat destructors, so refuse here, where both the search and the unwind start.
+	if (fi->nIpMapEntries) {
+		fprintf(stderr, "wibo: C++ function with an IP-to-state map (/O2 output) is not supported\n");
+		abort();
+	}
+	return fi;
 }
 
 // Runs the destructor actions of the states in [low, high], innermost first. Each action sets trylevel to its
