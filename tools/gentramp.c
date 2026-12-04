@@ -115,6 +115,14 @@ static void bline(Buf *b, const char *fmt, ...) {
     bprintf(b, "\n");
 }
 
+/* Returns a reference to a C symbol that macros.S mangles for the target (Mach-O prefixes '_').
+ * Bare names would miss that prefix, and Mach-O reads names starting with 'L' as local labels. */
+static const char *symRef(const char *name) {
+    static char buf[256];
+    snprintf(buf, sizeof buf, "SYMBOL_NAME(%s)", name);
+    return buf;
+}
+
 /* ---------- Tokens ---------- */
 
 enum { TK_IDENT, TK_NUM, TK_STR, TK_PUNCT, TK_EOF };
@@ -1380,7 +1388,7 @@ static long retSizeOrDie(const Sig *f) {
 static const int kVarargSlots = 16;
 
 static void emitThunk32(Buf *o, const Sig *f, int h2g) {
-    const char *callTarget = h2g ? "[eax+4]" : f->name;
+    const char *callTarget = h2g ? "[eax+4]" : symRef(f->name);
     long align = h2g ? 0 : 16;
 
     if (f->variadic) {
@@ -1466,7 +1474,7 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
     if (!h2g) {
         bline(o, "\tpush eax");
         bline(o, "\tsub esp, 12");
-        bline(o, "\tcall wibo_errnoGuestToHost");
+        bline(o, "\tcall SYMBOL_NAME(wibo_errnoGuestToHost)");
         bline(o, "\tadd esp, 12");
         bline(o, "\tpop eax");
     }
@@ -1514,7 +1522,7 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
         bline(o, "\tpush eax");
         bline(o, "\tpush edx");
         bline(o, "\tsub esp, 8");
-        bline(o, "\tcall wibo_errnoHostToGuest");
+        bline(o, "\tcall SYMBOL_NAME(wibo_errnoHostToGuest)");
         bline(o, "\tadd esp, 8");
         bline(o, "\tpop edx");
         bline(o, "\tpop eax");
@@ -1571,7 +1579,7 @@ static void emitThunk32(Buf *o, const Sig *f, int h2g) {
 }
 
 static void emitThunk64(Buf *o, const Sig *f, int h2g) {
-    const char *callTarget = h2g ? "edi" : f->name;
+    const char *callTarget = h2g ? "edi" : symRef(f->name);
     long align = h2g ? 0 : 16;
     Ty *srcSlotArgs[kVarargSlots + 8];
     Ty *tgtSlotArgs[kVarargSlots + 8];
@@ -1725,7 +1733,7 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
     bline(o, "\tand rsp, ~15");
     bline(o, "\tpush r10");
     bline(o, "\tpush r10");
-    bline(o, "\tcall wibo_errnoGuestToHost");
+    bline(o, "\tcall SYMBOL_NAME(wibo_errnoGuestToHost)");
     bline(o, "\tmov rsp, qword ptr [rsp]");
     bline(o, "\tpop r10");
 
@@ -1764,7 +1772,7 @@ static void emitThunk64(Buf *o, const Sig *f, int h2g) {
      * rsp is 16-byte aligned here, so the two pushes keep the call site aligned. */
     bline(o, "\tpush rax");
     bline(o, "\tpush rdx");
-    bline(o, "\tcall wibo_errnoHostToGuest");
+    bline(o, "\tcall SYMBOL_NAME(wibo_errnoHostToGuest)");
     bline(o, "\tpop rdx");
     bline(o, "\tpop rax");
     if (typeSize(f->ret) > 4)
@@ -1870,7 +1878,7 @@ static void emitThunkWin64(Buf *o, const Sig *f) {
 
     /* SysV variadic callees read al as the vector-register count; no floats are passed, so it is 0. */
     bline(o, "\txor eax, eax");
-    bline(o, "\tcall %s", f->name);
+    bline(o, "\tcall %s", symRef(f->name));
     if (f->ret->kind != TY_VOID && typeSize(f->ret) == 4 && signExtended(f->ret))
         bline(o, "\tmovsxd rax, eax");
 
