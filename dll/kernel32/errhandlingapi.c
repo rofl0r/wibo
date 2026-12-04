@@ -792,9 +792,11 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 		// on the target frame and returns the address to resume at. The callback runs on the host stack below
 		// the abandoned frames, so its own stack use cannot clobber them, and the record stays readable above it.
 		if (record->ExceptionCode == (DWORD)STATUS_UNWIND_CONSOLIDATE && record->NumberParameters >= 1) {
-			dropAbandonedGuestCallRecords(walk.landing.Rsp);
+			// The records stay linked during the callback, since a nested search (a rethrow from the catch) walks
+			// through the RtlUnwindEx caller to reach the frames outside the target.
 			UnwindConsolidateProc callback = (UnwindConsolidateProc)(uintptr_t)record->ExceptionInformation[0];
 			walk.landing.Rip = (uint64_t)(uintptr_t)call_UnwindConsolidateProc(callback, record);
+			dropAbandonedGuestCallRecords(walk.landing.Rsp);
 		}
 		resumeAtContext64(&walk.landing);
 	}
