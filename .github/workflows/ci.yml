@@ -7,169 +7,162 @@ on:
       - "LICENSE"
   pull_request:
 
-env:
-  DOCKER_BUILD_CHECKS_ANNOTATIONS: false
-  DOCKER_BUILD_SUMMARY: false
-
 jobs:
-  build:
-    name: Build ${{ matrix.display }}
+  build-linux:
+    name: Build Linux ${{ matrix.display }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - id: ubuntu-debug
-            display: Debug (32-bit)
-            dockerfile: Dockerfile.ubuntu
-            build_type: debug
-            default: false
-            suffix: -ubuntu-debug
-          - id: ubuntu-release
-            display: Release (32-bit)
-            dockerfile: Dockerfile.ubuntu
-            build_type: release
-            default: false
-            suffix: -ubuntu
-          - id: ubuntu-debug64
-            display: Debug (64-bit)
-            dockerfile: Dockerfile.ubuntu
-            build_type: debug64
-            default: false
-            suffix: 64-ubuntu-debug
-          - id: ubuntu-release64
-            display: Release (64-bit)
-            dockerfile: Dockerfile.ubuntu
-            build_type: release64
-            default: false
-            suffix: 64-ubuntu
-          - id: static-debug
-            display: Debug (Static, 32-bit)
-            dockerfile: Dockerfile
-            build_type: debug
-            platform: linux/386
-            default: false
-            suffix: -alpine-debug
-          - id: static-release
-            display: Release (Static, 32-bit)
-            dockerfile: Dockerfile
-            build_type: release
-            platform: linux/386
-            default: true
-            suffix: -alpine
-          - id: static-debug64
-            display: Debug (Static, 64-bit)
-            dockerfile: Dockerfile
-            build_type: debug
-            default: false
-            suffix: 64-alpine-debug
-          - id: static-release64
-            display: Release (Static, 64-bit)
-            dockerfile: Dockerfile
-            build_type: release
-            default: false
-            suffix: 64-alpine
+          - display: Release (32-bit)
+            debug: 0
+            cc: gcc -m32
+            asset: wibo-i686
+          - display: Debug (32-bit)
+            debug: 1
+            cc: gcc -m32
+            asset: wibo-i686-debug
+          - display: Release (64-bit)
+            debug: 0
+            cc: gcc
+            liburing: 1
+            asset: wibo-x86_64
+          - display: Debug (64-bit)
+            debug: 1
+            cc: gcc
+            liburing: 1
+            asset: wibo-x86_64-debug
+    env:
+      DEBUG: ${{ matrix.debug || 0 }}
+      CC: ${{ matrix.cc }}
+      WIBO_ENABLE_LIBURING: ${{ matrix.liburing || 0 }}
     steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils \
+            binutils-mingw-w64-i686 \
+            binutils-mingw-w64-x86-64 \
+            gcc-mingw-w64-i686 \
+            g++-mingw-w64-x86-64 \
+            gcc-mingw-w64-x86-64 \
+            gcc-multilib \
+            libc6-dev-i386 \
+            liburing-dev \
+            make
+
       - name: Checkout
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/decompals/wibo
-          tags: |
-            type=raw,value=latest,enable=${{ matrix.default && github.ref_type == 'tag' }}
-            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.ref_type == 'tag' }}
-            type=ref,event=tag,enable=${{ matrix.default }}
-            type=ref,event=tag,suffix=${{ matrix.suffix }}
-            type=ref,event=branch,enable=${{ matrix.default }}
-            type=ref,event=branch,suffix=${{ matrix.suffix }}
-            type=sha,enable=${{ matrix.default }}
-            type=sha,suffix=${{ matrix.suffix }}
-          flavor: |
-            latest=false
-
-      - name: Compute version
-        id: version
-        run: echo "wibo_version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
-
-      - name: Build Docker image
-        id: docker-build
-        uses: docker/build-push-action@v6
-        with:
-          file: ${{ matrix.dockerfile }}
-          build-args: |
-            BUILD_TYPE=${{ matrix.build_type }}
-            WIBO_VERSION=${{ steps.version.outputs.wibo_version }}
-          target: build
-          platforms: ${{ matrix.platform || 'linux/amd64' }}
+      - name: Build wibo
+        run: make WIBO_VERSION="$(git describe --tags --always)"
 
       - name: Tests
-        run: >
-          docker run --rm ${{ steps.docker-build.outputs.imageid }}
-          ctest --test-dir /wibo/build --output-on-failure
+        run: make test
 
-      - name: Export binary
-        uses: docker/build-push-action@v6
-        with:
-          file: ${{ matrix.dockerfile }}
-          build-args: |
-            BUILD_TYPE=${{ matrix.build_type }}
-            WIBO_VERSION=${{ steps.version.outputs.wibo_version }}
-          target: export
-          platforms: ${{ matrix.platform || 'linux/amd64' }}
-          outputs: |
-            type=local,dest=dist
+      - name: Bundle tests
+        run: make test-bundle
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push Docker image
-        if: github.event_name != 'pull_request' && github.repository == 'decompals/wibo'
-        uses: docker/build-push-action@v6
-        with:
-          file: ${{ matrix.dockerfile }}
-          build-args: |
-            BUILD_TYPE=${{ matrix.build_type }}
-            WIBO_VERSION=${{ steps.version.outputs.wibo_version }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+      - name: Stage artifact
+        run: |
+          mkdir -p "dist/${{ matrix.asset }}"
+          make -s print-wibo | while read -r bin; do
+            cp "$bin" "dist/${{ matrix.asset }}/"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:
-          name: ${{ matrix.id }}
-          path: dist/wibo
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}/
+
+  msvc-tests:
+    name: MSVC 6.0 toolchain tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-multilib \
+            libc6-dev-i386 \
+            make
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Build wibo32
+        run: make wibo32
+
+      - name: Download MSVC 6.0 command-line tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/msvc"
+          curl -fsSL https://github.com/OmniBlade/decomp.me/releases/download/msvcwin9x/msvc6.0.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP/msvc"
+
+      - name: Build and run MSVC-linked tests
+        run: test/msvc/run.sh "$RUNNER_TEMP/msvc" ./wibo32 build/wibo32-x86_64/generated
+
+  win64-msvc-cxx:
+    name: MSVC 64-bit C++ EH fixture
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build and run fixture with MSVC
+        shell: cmd
+        working-directory: test\msvc
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "OUT=%GITHUB_WORKSPACE%\dist\msvc-win64-cxx"
+          mkdir "%OUT%" || exit /b 1
+          cl /nologo /EHsc /MT /Fo"%OUT%\test_cxx_eh64.obj" /Fe"%OUT%\test_cxx_eh64.exe" test_cxx_eh.cpp || exit /b 1
+          dumpbin /nologo /imports "%OUT%\test_cxx_eh64.exe" > "%OUT%\imports.txt" || exit /b 1
+          type "%OUT%\imports.txt"
+          findstr /c:"__CxxFrameHandler4" "%OUT%\test_cxx_eh64.obj" >nul || exit /b 1
+          "%OUT%\test_cxx_eh64.exe" || exit /b 1
+          cl /nologo /EHsc /MT /d2FH4- /Fo"%OUT%\test_cxx_eh64_fh3.obj" /Fe"%OUT%\test_cxx_eh64_fh3.exe" test_cxx_eh.cpp || exit /b 1
+          findstr /c:"__CxxFrameHandler3" "%OUT%\test_cxx_eh64_fh3.obj" >nul || exit /b 1
+          "%OUT%\test_cxx_eh64_fh3.exe" || exit /b 1
+          cl /nologo /MT /Fo"%OUT%\test_seh_callee_finally64.obj" /Fe"%OUT%\test_seh_callee_finally64.exe" test_seh_callee_finally.c || exit /b 1
+          "%OUT%\test_seh_callee_finally64.exe" || exit /b 1
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: msvc-win64-cxx
+          path: dist/msvc-win64-cxx/
 
   build-macos:
     name: Build macOS ${{ matrix.display }}
     runs-on: ${{ matrix.os }}
+    # Apple Silicon runners default to arm64; wibo only runs x86 guests, so target x86_64 like main did.
+    env:
+      CC: clang -arch x86_64
     strategy:
       fail-fast: false
       matrix:
         include:
-          - id: macos-debug
-            os: macos-latest
+          - os: macos-latest
             display: Debug
-            preset: debug-macos
-            build_dir: debug
-          - id: macos-release
-            os: macos-latest
+            debug: 1
+            asset: wibo-macos-debug
+          - os: macos-latest
             display: Release
-            preset: release-macos
-            build_dir: release
+            debug: 0
+            asset: wibo-macos
           # For testing only
           - os: macos-15-intel
             display: Release (Intel)
-            preset: release-macos
+            debug: 0
     steps:
       - name: Install dependencies
         run: |
@@ -181,24 +174,30 @@ jobs:
           fetch-depth: 0
 
       - name: Build wibo
-        run: |
-          cmake --preset ${{ matrix.preset }}
-          cmake --build --preset ${{ matrix.preset }}
+        run: make DEBUG=${{ matrix.debug }}
 
       - name: Tests
-        run: ctest --preset ${{ matrix.preset }}
+        run: make DEBUG=${{ matrix.debug }} test
+
+      - name: Stage artifact
+        if: ${{ matrix.asset }}
+        run: |
+          mkdir -p "dist/${{ matrix.asset }}"
+          make -s print-wibo DEBUG=${{ matrix.debug }} | while read -r bin; do
+            cp "$bin" "dist/${{ matrix.asset }}/"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5
-        if: ${{ matrix.id }}
+        if: ${{ matrix.asset }}
         with:
-          name: ${{ matrix.id }}
-          path: build/${{ matrix.build_dir }}/wibo
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}/
 
   release:
     name: Publish Release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, build-macos]
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -206,21 +205,22 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v6
         with:
+          pattern: wibo-*
           path: artifacts
 
-      - name: Prepare artifacts
+      - name: Flatten artifacts
         run: |
-          mkdir artifacts/out
-          mv artifacts/static-release/wibo artifacts/out/wibo-i686
-          mv artifacts/static-debug/wibo artifacts/out/wibo-i686-debug
-          mv artifacts/static-release64/wibo artifacts/out/wibo-x86_64
-          mv artifacts/static-debug64/wibo artifacts/out/wibo-x86_64-debug
-          mv artifacts/macos-release/wibo artifacts/out/wibo-macos
-          mv artifacts/macos-debug/wibo artifacts/out/wibo-macos-debug
+          mkdir -p release
+          for dir in artifacts/*/; do
+            name=$(basename "$dir")
+            for f in "$dir"*; do
+              cp "$f" "release/${name}-$(basename "$f")"
+            done
+          done
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/out/*
+          files: release/*
           draft: true
           generate_release_notes: true
