@@ -850,6 +850,13 @@ void kernel32_unwindToHook(uint32_t landingEsp, uint64_t targetFrame, EXCEPTION_
 			(unsigned long long)targetFrame);
 	_exit(1);
 }
+
+void kernel32_unwindBelow(EXCEPTION_RECORD *record, uint64_t targetFrame) {
+	(void)record;
+	fprintf(stderr, "wibo: C++ exceptions are not supported on this host; cannot unwind below 0x%llx\n",
+			(unsigned long long)targetFrame);
+	_exit(1);
+}
 #else
 // Link records from tools/gentramp.c. Each g2h call pushes one onto the host stack, and TEB.GuestCallFrame chains
 // them innermost first. A record covers the guest stack from guestSp up to boundary, the guest seam of the enclosing

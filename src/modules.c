@@ -69,11 +69,11 @@ extern const ModuleStub lib_vcruntime;
 extern const ModuleStub lib_version;
 extern const ModuleStub lib_ws2;
 
-// setup.S
+// setup.S. Literal asm labels get no automatic prefix, so the user label prefix (e.g. "_" on Darwin) is added here.
 #if defined(__x86_64__)
-#define STUB_THUNK_ASM_NAME(N) "_Z9stubThunkILm" #N "EEvv"
+#define STUB_THUNK_ASM_NAME(N) STR(__USER_LABEL_PREFIX__) "_Z9stubThunkILm" #N "EEvv"
 #else
-#define STUB_THUNK_ASM_NAME(N) "_Z9stubThunkILj" #N "EEvv"
+#define STUB_THUNK_ASM_NAME(N) STR(__USER_LABEL_PREFIX__) "_Z9stubThunkILj" #N "EEvv"
 #endif
 
 #define STUB_THUNK_INDICES(X)                                                                                          \

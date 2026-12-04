@@ -4260,14 +4260,10 @@ int CDECL msvcrt__fstat(int fd, void *buf) {
 	return ret;
 }
 
-// struct _stat64 has 64-bit size and times. The int64 field is 8-byte aligned under PE32+ and
-// 4-byte aligned under PE32, so the offset depends on the guest build. Fields are written by offset
-// to avoid depending on host struct layout.
-#ifdef WIBO_GUEST64
+// struct _stat64 has 64-bit size and times, each 8-byte aligned, so st_size is at offset 24 and the
+// struct is 56 bytes for both PE32 and PE32+ (checked against MinGW i686 and x86_64 layouts).
+// Fields are written by offset to avoid depending on host struct layout.
 #define MS_STAT64_SIZE_OFF 24
-#else
-#define MS_STAT64_SIZE_OFF 20
-#endif
 #define MS_STAT64_BYTES (MS_STAT64_SIZE_OFF + 32)
 
 static void fillMsStat64(void *guest, const struct stat *st) {

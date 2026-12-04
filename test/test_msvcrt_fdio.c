@@ -49,26 +49,28 @@ int main(void) {
 	// Standard descriptors map to the standard handles.
 	TEST_CHECK(_get_osfhandle(1) != -1);
 
-	struct _utimbuf ub = {1000000000L, 1000000001L};
-	TEST_CHECK_EQ(0, _utime(path, &ub));
-	struct _stat st;
-	TEST_CHECK_EQ(0, _stat(path, &st));
-	TEST_CHECK_EQ(1000000000L, st.st_atime);
-	TEST_CHECK_EQ(1000000001L, st.st_mtime);
+	// Use the 64-bit entry points explicitly: the plain _utime/_stat names resolve to 32-bit
+	// MSVCRT exports at -O0 (libmingw only inlines the 64-bit wrappers when optimising).
+	struct __utimbuf64 ub = {1000000000LL, 1000000001LL};
+	TEST_CHECK_EQ(0, _utime64(path, &ub));
+	struct _stat64 st;
+	TEST_CHECK_EQ(0, _stat64(path, &st));
+	TEST_CHECK_EQ(1000000000LL, st.st_atime);
+	TEST_CHECK_EQ(1000000001LL, st.st_mtime);
 
-	struct _utimbuf ub2 = {1100000000L, 1100000001L};
-	TEST_CHECK_EQ(0, _futime(fd, &ub2));
-	TEST_CHECK_EQ(0, _stat(path, &st));
-	TEST_CHECK_EQ(1100000001L, st.st_mtime);
+	struct __utimbuf64 ub2 = {1100000000LL, 1100000001LL};
+	TEST_CHECK_EQ(0, _futime64(fd, &ub2));
+	TEST_CHECK_EQ(0, _stat64(path, &st));
+	TEST_CHECK_EQ(1100000001LL, st.st_mtime);
 
 	// NULL times mean "now".
 	time_t before = time(NULL);
-	TEST_CHECK_EQ(0, _utime(path, NULL));
-	TEST_CHECK_EQ(0, _stat(path, &st));
+	TEST_CHECK_EQ(0, _utime64(path, NULL));
+	TEST_CHECK_EQ(0, _stat64(path, &st));
 	TEST_CHECK(st.st_mtime >= before - 60 && st.st_mtime <= before + 60);
 
 	errno = 0;
-	TEST_CHECK_EQ(-1, _utime("msvcrt_fdio_missing.tmp", &ub));
+	TEST_CHECK_EQ(-1, _utime64("msvcrt_fdio_missing.tmp", &ub));
 	TEST_CHECK_EQ(ENOENT, errno);
 	TEST_CHECK_EQ(0, _close(fd));
 
