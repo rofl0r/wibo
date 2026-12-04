@@ -127,6 +127,8 @@ jobs:
           dumpbin /nologo /imports "%OUT%\test_cxx_eh64.exe" > "%OUT%\imports.txt" || exit /b 1
           type "%OUT%\imports.txt"
           "%OUT%\test_cxx_eh64.exe" || exit /b 1
+          cl /nologo /MT /Fo"%OUT%\test_seh_callee_finally64.obj" /Fe"%OUT%\test_seh_callee_finally64.exe" test_seh_callee_finally.c || exit /b 1
+          "%OUT%\test_seh_callee_finally64.exe" || exit /b 1
 
       - name: Upload artifact
         uses: actions/upload-artifact@v5
