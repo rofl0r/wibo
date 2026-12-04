@@ -314,6 +314,12 @@ reaches the target frame, the callback runs and its return value is the RIP
 to resume at, matching Wine's `signal_x86_64.c`. `kernel32_unwindTo` drops the
 abandoned call records, runs the callback, and resumes at the returned context.
 
+A rethrow from the catch funclet runs a nested search while the outer unwind is
+still in its consolidate callback. Frames whose UHANDLER already ran in that
+unwind are recorded per thread and skipped by the nested search and unwind, so
+their EHANDLERs do not run twice. The record is trimmed to its depth at entry
+when the walk resumes, so it lives only as long as the consolidate that needs it.
+
 ### C++ exceptions (MinGW libgcc, Win64)
 
 MinGW g++ binaries use libgcc's `__gxx_personality_seh0`, which runs on the

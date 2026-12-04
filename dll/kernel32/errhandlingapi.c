@@ -519,6 +519,20 @@ static void contextToUcontext(const WiboWin64Context *ctx, ucontext_t *uc) {
 	g[REG_EFL] = (greg_t)ctx->EFlags;
 }
 
+// Establishers of the frames whose UHANDLER has already run in an unwind that is still in progress. A nested
+// search or unwind that runs inside that unwind's consolidate callback must not run their handlers again.
+static __thread uint64_t t_uhDone[1024];
+static __thread int t_uhDoneCount;
+
+static bool uhAlreadyRan(uint64_t establisher) {
+	for (int i = 0; i < t_uhDoneCount; i++) {
+		if (t_uhDone[i] == establisher) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Records of frames that the resumed code has abandoned lie below its stack pointer.
 static void dropAbandonedGuestCallRecords(uint64_t rsp) {
 	GuestCallRecord *rec = currentThreadTeb->GuestCallFrame;
@@ -591,7 +605,7 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 			return GuestWalkFailed;
 		}
 		uint32_t wanted = w->unwinding ? UNW_FLAG_UHANDLER : UNW_FLAG_EHANDLER;
-		if ((info.handlerFlags & wanted) && info.languageHandler) {
+		if ((info.handlerFlags & wanted) && info.languageHandler && !uhAlreadyRan(info.establisherFrame)) {
 			WiboDispatcherContext dispatch;
 			memset(&dispatch, 0, sizeof(dispatch));
 			// Windows hands handlers the return address for caller frames; the lookup above uses rip-1.
@@ -612,6 +626,9 @@ static GuestWalkResult guestWalk(GuestWalk *w, const WiboContext64 *start, bool 
 				disposition = handler(w->record, info.establisherFrame, &frameContext, &dispatch);
 				if (disposition != WiboExceptionContinueSearch) {
 					return GuestWalkFailed;
+				}
+				if (!isTarget && t_uhDoneCount < (int)(sizeof(t_uhDone) / sizeof(t_uhDone[0]))) {
+					t_uhDone[t_uhDoneCount++] = info.establisherFrame;
 				}
 			} else {
 				disposition = handler(w->record, info.establisherFrame, w->exCtx, &dispatch);
@@ -794,6 +811,7 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 	walk.targetFrame = targetFrame;
 	walk.targetIp = targetIp;
 	walk.returnValue = returnValue;
+	const int uhDepth = t_uhDoneCount;
 	if (guestUnwindFrom(&walk, &start, true, rec->prev) == GuestWalkTargetReached) {
 		// The MS CRT unwinds with STATUS_UNWIND_CONSOLIDATE to run catch funclets. Its callback runs the catch
 		// on the target frame and returns the address to resume at. The callback runs on the host stack below
@@ -805,6 +823,8 @@ void kernel32_unwindTo(uint64_t targetFrame, uint64_t targetIp, EXCEPTION_RECORD
 			walk.landing.Rip = (uint64_t)(uintptr_t)call_UnwindConsolidateProc(callback, record);
 			dropAbandonedGuestCallRecords(walk.landing.Rsp);
 		}
+		// Only the frames this walk unwound are scoped to it; outer walks keep their entries.
+		t_uhDoneCount = uhDepth;
 		resumeAtContext64(&walk.landing);
 	}
 	fprintf(stderr, "wibo: RtlUnwindEx could not unwind to frame 0x%llx\n", (unsigned long long)targetFrame);
