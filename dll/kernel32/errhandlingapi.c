@@ -1,3 +1,10 @@
+#ifdef __APPLE__
+// Newer macOS SDKs only expose the deprecated ucontext API when _XOPEN_SOURCE is set.
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE
+#endif
+#endif
+
 #include "errhandlingapi.h"
 
 #include "common.h"

@@ -6,16 +6,19 @@
 
 #include "test_assert.h"
 
-// The MinGW header swprintf takes a count, so bind the MS CRT (count-less) entry point directly.
+// The MS CRT swprintf is count-less, but newer MinGW libmingw32 defines its own count-taking
+// _swprintf/swprintf, which a plain symbol binding would pick over msvcrt. dllimport makes the
+// call go through the msvcrt import slot instead.
 #ifdef __i386__
 #define MS_SWPRINTF "_swprintf"
 #else
 #define MS_SWPRINTF "swprintf"
 #endif
-extern int ms_swprintf(wchar_t *buf, const wchar_t *format, ...) __asm__(MS_SWPRINTF);
+__declspec(dllimport) int ms_swprintf(wchar_t *buf, const wchar_t *format, ...) __asm__(MS_SWPRINTF);
 
-// Binds the MS CRT _vsnwprintf, which takes a guest va_list.
-extern int ms_vsnwprintf(wchar_t *buf, size_t count, const wchar_t *format, va_list ap) __asm__("_vsnwprintf");
+// Binds the MS CRT _vsnwprintf, which takes a guest va_list. Like swprintf above, dllimport
+// keeps libmingw's own count-semantics _vsnwprintf from being bound instead.
+__declspec(dllimport) int ms_vsnwprintf(wchar_t *buf, size_t count, const wchar_t *format, va_list ap) __asm__("_vsnwprintf");
 
 static int callVsnwprintf(wchar_t *buf, size_t count, const wchar_t *format, ...) {
 	va_list ap;

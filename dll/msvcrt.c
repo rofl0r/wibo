@@ -2966,6 +2966,11 @@ int CDECL msvcrt____mb_cur_max_func(void) {
 	return MB_CUR_MAX;
 }
 
+int *CDECL msvcrt___p___mb_cur_max(void) {
+	HOST_CONTEXT_GUARD();
+	return &g_mbCurMax;
+}
+
 unsigned int CDECL msvcrt____lc_codepage_func(void) {
 	HOST_CONTEXT_GUARD();
 	return 0;

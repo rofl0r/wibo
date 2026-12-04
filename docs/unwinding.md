@@ -332,12 +332,16 @@ lands in the target frame.
 - `RtlCaptureContext` captures the callee-saved registers from the
   `GuestCallRecord`. Volatile registers are zero.
 
-MSVC C++ EH on Win64 is not implemented. MinGW output does not exercise
-the PE32 MSVC path (see "MSVC C++ exceptions" above).
+MSVC C++ EH on Win64 runs the guest's own `__CxxFrameHandler4` (the default
+`cl /MT` x64 link) or `__CxxFrameHandler3` (`/d2FH4-`). wibo does not supply
+either handler; it supplies the unwind services they call (`RtlUnwindEx`,
+`STATUS_UNWIND_CONSOLIDATE`, `RtlPcToFileHeader`, the rethrow search). The
+`win64-msvc-cxx` CI job asserts both handlers; that step is not yet run. The
+`testNestedRethrow` case in `test/msvc/test_cxx_eh.cpp` still fails (see
+`docs/translation-fixes.md`).
 
 ## Not yet implemented
 
-- MSVC C++ exceptions on Win64 (`__CxxFrameHandler3`).
 - Exit unwinds and collided unwinds on either guest bitness.
 
 ## Verification

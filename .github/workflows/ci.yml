@@ -126,7 +126,11 @@ jobs:
           cl /nologo /EHsc /MT /Fo"%OUT%\test_cxx_eh64.obj" /Fe"%OUT%\test_cxx_eh64.exe" test_cxx_eh.cpp || exit /b 1
           dumpbin /nologo /imports "%OUT%\test_cxx_eh64.exe" > "%OUT%\imports.txt" || exit /b 1
           type "%OUT%\imports.txt"
+          findstr /c:"__CxxFrameHandler4" "%OUT%\test_cxx_eh64.obj" >nul || exit /b 1
           "%OUT%\test_cxx_eh64.exe" || exit /b 1
+          cl /nologo /EHsc /MT /d2FH4- /Fo"%OUT%\test_cxx_eh64_fh3.obj" /Fe"%OUT%\test_cxx_eh64_fh3.exe" test_cxx_eh.cpp || exit /b 1
+          findstr /c:"__CxxFrameHandler3" "%OUT%\test_cxx_eh64_fh3.obj" >nul || exit /b 1
+          "%OUT%\test_cxx_eh64_fh3.exe" || exit /b 1
           cl /nologo /MT /Fo"%OUT%\test_seh_callee_finally64.obj" /Fe"%OUT%\test_seh_callee_finally64.exe" test_seh_callee_finally.c || exit /b 1
           "%OUT%\test_seh_callee_finally64.exe" || exit /b 1
 

@@ -233,6 +233,7 @@ void WINAPI msvcrt__CxxThrowException(void *object, void *throwInfo);
 char *CDECL msvcrt___unDName(char *outputString, const char *name, int maxStringLength, void *pAlloc, void *pFree,
 							 unsigned short flags);
 int CDECL msvcrt____mb_cur_max_func(void);
+int *CDECL msvcrt___p___mb_cur_max(void);
 unsigned int CDECL msvcrt____lc_codepage_func(void);
 int *CDECL msvcrt__errno(void);
 void *CDECL msvcrt_localeconv(void);
