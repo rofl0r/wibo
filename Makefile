@@ -135,7 +135,9 @@ else
 ENABLE_URING := 0
 endif
 
-HAVE_GETTID := $(shell printf '%s\n' '#include <pthread.h>' \
+# A bare '#' starts a make comment (and breaks the $(shell) call on Apple's GNU make 3.81).
+HASH := \#
+HAVE_GETTID := $(shell printf '%s\n' '$(HASH)include <pthread.h>' \
 	'int main(void) { return (int)(long)(void *)pthread_gettid_np; }' \
 	| $(CC) -D_GNU_SOURCE -x c - -o /dev/null -lpthread >/dev/null 2>&1 && echo 1)
 ifeq ($(HAVE_GETTID),1)

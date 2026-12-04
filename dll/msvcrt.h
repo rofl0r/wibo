@@ -72,6 +72,7 @@ int CDECL_VARARG msvcrt__open(LPCSTR filename, int flags, ...);
 int CDECL_VARARG msvcrt__sopen(LPCSTR filename, int flags, int shflag, ...);
 int CDECL_VARARG msvcrt_swprintf(LPWSTR buf, LPCWSTR format, ...);
 int CDECL_VARARG msvcrt__swprintf(LPWSTR buf, LPCWSTR format, ...);
+int CDECL msvcrt__vsnwprintf(LPWSTR buf, SIZE_T count, LPCWSTR format, void *ap);
 int CDECL msvcrt__access(LPCSTR filename, int mode);
 HANDLE CDECL msvcrt__get_osfhandle(int fd);
 int CDECL msvcrt__open_osfhandle(HANDLE osfhandle, int flags);
@@ -178,6 +179,7 @@ LPSTR CDECL msvcrt__mbspbrk(LPCSTR str, LPCSTR set);
 LPSTR CDECL msvcrt__mbstok(LPSTR str, LPCSTR delim);
 
 void *CDECL msvcrt___iob_func(void);
+void *CDECL msvcrt___p__iob(void);
 int *CDECL msvcrt___p__commode(void);
 int *CDECL msvcrt___p__fmode(void);
 GUEST_PTR *CDECL msvcrt___p___initenv(void);

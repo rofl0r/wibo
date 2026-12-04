@@ -1085,6 +1085,11 @@ void *CDECL msvcrt___iob_func(void) {
 	return g_iob;
 }
 
+void *CDECL msvcrt___p__iob(void) {
+	HOST_CONTEXT_GUARD();
+	return g_iob;
+}
+
 int *CDECL msvcrt___p__commode(void) {
 	HOST_CONTEXT_GUARD();
 	return &g_commode;
@@ -1181,20 +1186,43 @@ int CDECL msvcrt_vsprintf(LPSTR buf, LPCSTR format, void *ap) {
 }
 
 // The format is narrowed for parsing and the narrow result is widened into the
-// guest buffer, so non-ASCII wide characters lose their high bytes.
-static int swprintfHost(LPWSTR buf, LPCWSTR format, va_list *ap) {
+// guest buffer, so non-ASCII wide characters lose their high bytes. Follows
+// formatBounded's _snwprintf semantics: a truncated result writes count
+// characters with no terminator and returns -1.
+static int wideFormatBounded(LPWSTR buf, size_t count, LPCWSTR format, ArgSource *src) {
 	char *narrowFmt = wstr_to_ascii(format, SIZE_MAX);
 	OutBuf o = {0};
-	ArgSource src = {.host = ap, .ms = NULL, .wideFmt = 1};
-	formatMs(&o, narrowFmt, &src);
+	src->wideFmt = 1;
+	formatMs(&o, narrowFmt, src);
 	free(narrowFmt);
-	for (size_t i = 0; i < o.len; i++) {
+	int ret;
+	size_t n;
+	if (o.len < count) {
+		n = o.len;
+		ret = (int)o.len;
+	} else {
+		n = count;
+		ret = -1;
+	}
+	for (size_t i = 0; i < n; i++) {
 		buf[i] = (unsigned char)o.data[i];
 	}
-	buf[o.len] = 0;
-	int n = (int)o.len;
+	if (o.len < count) {
+		buf[o.len] = 0;
+	}
 	free(o.data);
-	return n;
+	return ret;
+}
+
+static int swprintfHost(LPWSTR buf, LPCWSTR format, va_list *ap) {
+	ArgSource src = {.host = ap, .ms = NULL};
+	return wideFormatBounded(buf, SIZE_MAX, format, &src);
+}
+
+int CDECL msvcrt__vsnwprintf(LPWSTR buf, SIZE_T count, LPCWSTR format, void *ap) {
+	HOST_CONTEXT_GUARD();
+	ArgSource src = {.host = NULL, .ms = ap};
+	return wideFormatBounded(buf, count, format, &src);
 }
 
 int CDECL_VARARG msvcrt_swprintf(LPWSTR buf, LPCWSTR format, ...) {

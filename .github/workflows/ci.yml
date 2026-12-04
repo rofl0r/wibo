@@ -137,6 +137,9 @@ jobs:
   build-macos:
     name: Build macOS ${{ matrix.display }}
     runs-on: ${{ matrix.os }}
+    # Apple Silicon runners default to arm64; wibo only runs x86 guests, so target x86_64 like main did.
+    env:
+      CC: clang -arch x86_64
     strategy:
       fail-fast: false
       matrix:
