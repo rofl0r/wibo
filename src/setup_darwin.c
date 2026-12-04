@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 
+// The header declares `union ldt_entry` without a typedef; C needs the tag.
+typedef union ldt_entry ldt_entry;
+
 // https://github.com/apple/darwin-libpthread/blob/03c4628c8940cca6fd6a82957f683af804f62e7f/private/tsd_private.h#L92-L97
 #define _PTHREAD_TSD_SLOT_RESERVED_WIN64 6
 

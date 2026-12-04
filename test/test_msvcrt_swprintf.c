@@ -8,13 +8,9 @@
 
 // The MS CRT swprintf is count-less, but newer MinGW libmingw32 defines its own count-taking
 // _swprintf/swprintf, which a plain symbol binding would pick over msvcrt. dllimport makes the
-// call go through the msvcrt import slot instead.
-#ifdef __i386__
-#define MS_SWPRINTF "_swprintf"
-#else
-#define MS_SWPRINTF "swprintf"
-#endif
-__declspec(dllimport) int ms_swprintf(wchar_t *buf, const wchar_t *format, ...) __asm__(MS_SWPRINTF);
+// call go through the msvcrt import slot instead. msvcrt exports the name _swprintf on both
+// architectures (__imp__swprintf); plain swprintf has no import slot on x64.
+__declspec(dllimport) int ms_swprintf(wchar_t *buf, const wchar_t *format, ...) __asm__("_swprintf");
 
 // Binds the MS CRT _vsnwprintf, which takes a guest va_list. Like swprintf above, dllimport
 // keeps libmingw's own count-semantics _vsnwprintf from being bound instead.
