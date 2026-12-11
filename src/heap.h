@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 // Opaque per-guest-heap state (HeapCreate). The default process heap is wibo_heap_guestMalloc & co.
 typedef struct Heap Heap;
@@ -43,10 +44,11 @@ VmStatus wibo_heap_virtualProtect(void *baseAddress, size_t regionSize, DWORD ne
 VmStatus wibo_heap_virtualQuery(const void *address, MEMORY_BASIC_INFORMATION *outInfo);
 VmStatus wibo_heap_virtualReset(void *baseAddress, size_t regionSize);
 
-VmStatus wibo_heap_reserveViewRange(size_t regionSize, uintptr_t minAddr, uintptr_t maxAddr, void **baseAddress);
-VmStatus wibo_heap_reserveViewRangeAt(void *baseAddress, size_t regionSize);
+void *wibo_heap_mapViewRange(void *requestedBase, size_t regionSize, int prot, int flags, int fd, off_t offset,
+							 int *outErr);
 void wibo_heap_registerViewRange(void *baseAddress, size_t regionSize, DWORD allocationProtect, DWORD protect);
 void wibo_heap_releaseViewRange(void *baseAddress, size_t regionSize);
+void wibo_heap_unrecordViewRange(void *baseAddress);
 
 DWORD wibo_heap_win32ErrorFromVmStatus(VmStatus status);
 NTSTATUS wibo_heap_ntStatusFromVmStatus(VmStatus status);

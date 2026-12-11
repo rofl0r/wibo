@@ -432,8 +432,6 @@ static LPVOID mapViewOfFileInternal(MappingObject *mapping, DWORD dwDesiredAcces
 
 	int mmapFd = mapping->anonymous ? -1 : mapping->fd;
 	void *requestedBase = NULL;
-	// Claim the range in the guest mapping table before mapping.
-	VmStatus reserveStatus;
 	if (baseAddress) {
 		uintptr_t baseAddr = (uintptr_t)baseAddress;
 		if (baseAddr == 0 || (baseAddr % kVirtualAllocationGranularity) != 0) {
@@ -461,32 +459,24 @@ static LPVOID mapViewOfFileInternal(MappingObject *mapping, DWORD dwDesiredAcces
 			return NULL;
 		}
 		requestedBase = (void *)mapBaseAddr;
-		reserveStatus = wibo_heap_reserveViewRangeAt(requestedBase, mapLength);
-	} else {
-		reserveStatus = wibo_heap_reserveViewRange(mapLength, 0, 0, &requestedBase);
-	}
-	if (reserveStatus != VmStatus_Success) {
-		kernel32_setLastError(wibo_heap_win32ErrorFromVmStatus(reserveStatus));
-		return NULL;
 	}
 
-	errno = 0;
-	void *mapBase = mmap(requestedBase, mapLength, prot, flags | MAP_FIXED, mmapFd, alignedOffset);
-	if (mapBase == MAP_FAILED) {
-		int err = errno;
-		if (baseAddress && (err == ENOMEM || err == EEXIST || err == EINVAL || err == EPERM)) {
+	// The heap places the view without replacing host mappings, and picks another range if the host owns the chosen one.
+	int mapErr = 0;
+	void *mapBase = wibo_heap_mapViewRange(requestedBase, mapLength, prot, flags, mmapFd, alignedOffset, &mapErr);
+	if (mapBase == NULL) {
+		if (baseAddress && (mapErr == ENOMEM || mapErr == EEXIST || mapErr == EINVAL || mapErr == EPERM)) {
 			kernel32_setLastError(ERROR_INVALID_ADDRESS);
 		} else {
-			kernel32_setLastError(wibo_winErrorFromErrno(err));
+			kernel32_setLastError(wibo_winErrorFromErrno(mapErr));
 		}
-		wibo_heap_releaseViewRange(requestedBase, mapLength);
 		return NULL;
 	}
 	void *viewPtr = (uint8_t *)mapBase + offsetDelta;
 	if (baseAddress && viewPtr != baseAddress) {
 		munmap(mapBase, mapLength);
 		kernel32_setLastError(ERROR_INVALID_ADDRESS);
-		wibo_heap_releaseViewRange(requestedBase, mapLength);
+		wibo_heap_unrecordViewRange(mapBase);
 		return NULL;
 	}
 	uintptr_t viewLength = (uintptr_t)length;

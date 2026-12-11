@@ -51,6 +51,7 @@ static const uintptr_t kTwoGB = 0x80000000UL;
 #endif
 static const size_t kVirtualAllocationGranularity = 64UL * 1024UL;
 static const uintptr_t kDefaultMmapMinAddr = 0x10000u;
+static const int kMaxPlacementAttempts = 64;
 
 #define GUEST_ARENA_SIZE ((size_t)64 << 20)
 #define LARGE_ALLOC_THRESHOLD ((size_t)8 << 20)
@@ -148,24 +149,25 @@ static void setVirtualAllocationName(void *ptr, size_t len, const char *name) {
 #endif
 }
 
-#ifdef __linux__
-static void reserveGuestRange(uintptr_t start, uintptr_t end) {
-	if (start >= end) {
-		return;
-	}
-	size_t len = end - start;
-	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+// Maps len bytes exactly at addr or returns NULL with errno set. Never replaces an existing mapping: the host can own
+// addr even when the bookkeeping does not know about it, so a clash is reported as EEXIST.
+static void *mapExactAt(uintptr_t addr, size_t len, int prot, int flags, int fd, off_t offset, int *outErr) {
 #ifdef MAP_FIXED_NOREPLACE
 	flags |= MAP_FIXED_NOREPLACE;
 #endif
-	void *ptr = mmap((void *)start, len, PROT_NONE, flags, -1, 0);
-	if (ptr == MAP_FAILED || (uintptr_t)ptr != start) {
-		LOG_ERR("heap: failed to reserve guest address space\n");
-		_exit(1);
+	void *p = mmap((void *)addr, len, prot, flags, fd, offset);
+	if (p == MAP_FAILED) {
+		*outErr = errno;
+		return NULL;
 	}
-	setVirtualAllocationName(ptr, len, "wibo reserved");
+	// Kernels without MAP_FIXED_NOREPLACE treat addr as a hint, so verify the placement.
+	if ((uintptr_t)p != addr) {
+		munmap(p, len);
+		*outErr = EEXIST;
+		return NULL;
+	}
+	return p;
 }
-#endif
 
 static int posixProtectFromWin32(DWORD flProtect) {
 	switch (flProtect & 0xFF) {
@@ -421,17 +423,18 @@ static void refreshGuestMappingLocked(const VirtualAllocation *region) {
 	recordGuestMappingLocked(region->base, region->size, allocationProtect, state, protect, region->type);
 }
 
-static bool mapAtAddrLocked(uintptr_t addr, size_t size, const char *name, void **outPtr) {
-	void *p = mmap((void *)addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-	if (p == MAP_FAILED) {
-		return false;
-	}
-	setVirtualAllocationName(p, size, name);
-	recordGuestMappingLocked((uintptr_t)p, size, PAGE_READWRITE, MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE);
-	if (outPtr) {
-		*outPtr = p;
-	}
-	return true;
+// Records a range the host owns, so findFreeMappingLocked stops offering it. Requires g_mappingsMutex.
+static void markHostRangeLocked(uintptr_t base, size_t size) {
+	MEMORY_BASIC_INFORMATION info = {
+		.BaseAddress = toGuestPtr((void *)base),
+		.AllocationBase = toGuestPtr((void *)base),
+		.AllocationProtect = PAGE_NOACCESS,
+		.RegionSize = size,
+		.State = MEM_RESERVE,
+		.Protect = PAGE_NOACCESS,
+		.Type = 0, // external
+	};
+	mappingPut(base, &info);
 }
 
 // Chooses a granularity-aligned placement of alignedSize within [gapStart, gapEnd).
@@ -521,21 +524,43 @@ static bool findFreeMappingLocked(size_t size, uintptr_t minAddr, uintptr_t maxA
 	return false;
 }
 
+// Maps a free range chosen from the bookkeeping. The host can own ranges the bookkeeping does not know about, so a
+// clash marks that range and chooses another. Requires g_mappingsMutex.
+static bool mapFreeRangeLocked(size_t size, uintptr_t minAddr, uintptr_t maxAddr, bool preferTop, int prot, int flags,
+							   void **outPtr) {
+	for (int attempt = 0; attempt < kMaxPlacementAttempts; ++attempt) {
+		uintptr_t cand = 0;
+		if (!findFreeMappingLocked(size, minAddr, maxAddr, preferTop, &cand)) {
+			return false;
+		}
+		int err = 0;
+		void *p = mapExactAt(cand, size, prot, flags, -1, 0, &err);
+		if (p != NULL) {
+			*outPtr = p;
+			return true;
+		}
+		if (err != EEXIST) {
+			return false;
+		}
+		markHostRangeLocked(cand, size);
+	}
+	return false;
+}
+
 static bool mapArena(size_t size, uintptr_t minAddr, uintptr_t maxAddr, bool preferTop, const char *name,
 					 void **outPtr, size_t *outSize) {
 	pthread_mutex_lock(&g_mappingsMutex);
 	const size_t ps = wibo_heap_systemPageSize();
 	size = (size + ps - 1) & ~(ps - 1);
-	uintptr_t cand = 0;
 	void *p = NULL;
-	bool ok = false;
-	if (findFreeMappingLocked(size, minAddr, maxAddr, preferTop, &cand)) {
-		DEBUG_LOG("heap: found free mapping at %lx\n", cand);
-		if (mapAtAddrLocked(cand, size, name, &p)) {
-			*outPtr = p;
-			*outSize = size;
-			ok = true;
-		}
+	bool ok = mapFreeRangeLocked(size, minAddr, maxAddr, preferTop, PROT_READ | PROT_WRITE,
+								 MAP_PRIVATE | MAP_ANONYMOUS, &p);
+	if (ok) {
+		DEBUG_LOG("heap: mapped %s at %p\n", name, p);
+		setVirtualAllocationName(p, size, name);
+		recordGuestMappingLocked((uintptr_t)p, size, PAGE_READWRITE, MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE);
+		*outPtr = p;
+		*outSize = size;
 	}
 	pthread_mutex_unlock(&g_mappingsMutex);
 	return ok;
@@ -643,22 +668,26 @@ static VmStatus reserveRegionLocked(void *requestedAddress, size_t requestedSize
 			return VmStatus_InvalidParameter;
 		}
 		length = (size_t)aligned;
-		if (!findFreeMappingLocked(length, kLowMemoryStart, kTopDownStart, topDown, &base)) {
-			return VmStatus_NoMemory;
-		}
-		if (base >= kTwoGB || (base + length) > kTwoGB) {
-			return VmStatus_NoMemory;
-		}
 	}
 
 	int prot = commit ? posixProtectFromWin32(protect) : PROT_NONE;
-	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
+	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 	if (!commit) {
 		flags |= MAP_NORESERVE;
 	}
-	void *mapped = mmap((void *)base, length, prot, flags, -1, 0);
-	if (mapped == MAP_FAILED) {
-		return vmStatusFromErrno(errno);
+	void *mapped = NULL;
+	if (requestedAddress != NULL) {
+		int err = 0;
+		mapped = mapExactAt(base, length, prot, flags, -1, 0, &err);
+		if (mapped == NULL) {
+			if (err == EEXIST) {
+				markHostRangeLocked(base, length);
+				return VmStatus_InvalidAddress;
+			}
+			return vmStatusFromErrno(err);
+		}
+	} else if (!mapFreeRangeLocked(length, kLowMemoryStart, kTopDownStart, topDown, prot, flags, &mapped)) {
+		return VmStatus_NoMemory;
 	}
 	setVirtualAllocationName(mapped, length, type == MEM_IMAGE ? "wibo guest image" : "wibo guest allocated");
 
@@ -816,12 +845,10 @@ static VmStatus releaseRegionLocked(void *baseAddress, size_t regionSize) {
 	}
 	size_t length = g_virtualAllocations.data[idx].size;
 	virtualAllocationErase(idx);
-	// Replace with PROT_NONE + MAP_NORESERVE to release physical memory
-	void *res = mmap((void *)base, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-	if (res == MAP_FAILED) {
+	// Unmap rather than leave a placeholder, so the address is free for later guest or host mappings.
+	if (munmap((void *)base, length) != 0) {
 		return vmStatusFromErrno(errno);
 	}
-	setVirtualAllocationName(res, length, "wibo reserved");
 	eraseGuestMappingLocked(base);
 	return VmStatus_Success;
 }
@@ -1010,58 +1037,48 @@ VmStatus wibo_heap_virtualQuery(const void *address, MEMORY_BASIC_INFORMATION *o
 	return VmStatus_Success;
 }
 
-VmStatus wibo_heap_reserveViewRange(size_t regionSize, uintptr_t minAddr, uintptr_t maxAddr, void **baseAddress) {
-	if (!baseAddress || regionSize == 0) {
-		return VmStatus_InvalidParameter;
-	}
+// Maps a file view at requestedBase, or at a free guest range when requestedBase is NULL. On success the range is
+// recorded as reserved; registerViewRange updates it. On failure nothing is recorded and *outErr holds the errno.
+void *wibo_heap_mapViewRange(void *requestedBase, size_t regionSize, int prot, int flags, int fd, off_t offset,
+							 int *outErr) {
 	const uintptr_t pageSize = wibo_heap_systemPageSize();
-	size_t aligned = (size_t)alignUp((uintptr_t)regionSize, pageSize);
-	if (aligned == 0) {
-		return VmStatus_InvalidParameter;
+	size_t length = (size_t)alignUp((uintptr_t)regionSize, pageSize);
+	*outErr = ENOMEM;
+	if (length == 0) {
+		*outErr = EINVAL;
+		return NULL;
 	}
-	if (minAddr == 0) {
-		minAddr = kLowMemoryStart;
-	}
-	if (maxAddr == 0) {
-		maxAddr = kTopDownStart;
-	}
-	if (minAddr >= maxAddr || aligned > (maxAddr - minAddr)) {
-		return VmStatus_InvalidParameter;
-	}
-	uintptr_t candidate = 0;
+	void *mapped = NULL;
 	pthread_mutex_lock(&g_mappingsMutex);
-	bool found = findFreeMappingLocked(aligned, minAddr, maxAddr, false, &candidate);
-	if (found) {
-		recordGuestMappingLocked(candidate, aligned, PAGE_NOACCESS, MEM_RESERVE, PAGE_NOACCESS, MEM_MAPPED);
+	for (int attempt = 0; attempt < kMaxPlacementAttempts; ++attempt) {
+		uintptr_t base = 0;
+		if (requestedBase != NULL) {
+			base = (uintptr_t)requestedBase;
+			if (base >= kTwoGB || length > kTwoGB - base || overlapsExistingMappingLocked(base, length)) {
+				*outErr = EEXIST;
+				break;
+			}
+		} else if (!findFreeMappingLocked(length, kLowMemoryStart, kTopDownStart, false, &base)) {
+			*outErr = ENOMEM;
+			break;
+		}
+		int err = 0;
+		mapped = mapExactAt(base, length, prot, flags, fd, offset, &err);
+		if (mapped != NULL) {
+			recordGuestMappingLocked(base, length, PAGE_NOACCESS, MEM_RESERVE, PAGE_NOACCESS, MEM_MAPPED);
+			break;
+		}
+		*outErr = err;
+		if (err != EEXIST) {
+			break;
+		}
+		markHostRangeLocked(base, length);
+		if (requestedBase != NULL) {
+			break;
+		}
 	}
 	pthread_mutex_unlock(&g_mappingsMutex);
-	if (!found) {
-		return VmStatus_NoMemory;
-	}
-	*baseAddress = (void *)candidate;
-	return VmStatus_Success;
-}
-
-VmStatus wibo_heap_reserveViewRangeAt(void *baseAddress, size_t regionSize) {
-	if (!baseAddress || regionSize == 0) {
-		return VmStatus_InvalidParameter;
-	}
-	const uintptr_t pageSize = wibo_heap_systemPageSize();
-	size_t aligned = (size_t)alignUp((uintptr_t)regionSize, pageSize);
-	if (aligned == 0) {
-		return VmStatus_InvalidParameter;
-	}
-	uintptr_t base = (uintptr_t)baseAddress;
-	if (base >= kTwoGB || aligned > (kTwoGB - base)) {
-		return VmStatus_InvalidAddress;
-	}
-	pthread_mutex_lock(&g_mappingsMutex);
-	bool overlaps = overlapsExistingMappingLocked(base, aligned);
-	if (!overlaps) {
-		recordGuestMappingLocked(base, aligned, PAGE_NOACCESS, MEM_RESERVE, PAGE_NOACCESS, MEM_MAPPED);
-	}
-	pthread_mutex_unlock(&g_mappingsMutex);
-	return overlaps ? VmStatus_InvalidAddress : VmStatus_Success;
+	return mapped;
 }
 
 void wibo_heap_registerViewRange(void *baseAddress, size_t regionSize, DWORD allocationProtect, DWORD protect) {
@@ -1082,11 +1099,15 @@ void wibo_heap_releaseViewRange(void *baseAddress, size_t regionSize) {
 	const uintptr_t pageSize = wibo_heap_systemPageSize();
 	size_t aligned = (size_t)alignUp((uintptr_t)regionSize, pageSize);
 	pthread_mutex_lock(&g_mappingsMutex);
-	// Put the PROT_NONE placeholder back, as virtualFree does, so an unrelated host mmap can't land here
-	void *res = mmap(baseAddress, aligned, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-	if (res != MAP_FAILED) {
-		setVirtualAllocationName(res, aligned, "wibo reserved");
-	}
+	// The caller still maps this view, so unmapping it cannot affect host mappings.
+	munmap(baseAddress, aligned);
+	eraseGuestMappingLocked((uintptr_t)baseAddress);
+	pthread_mutex_unlock(&g_mappingsMutex);
+}
+
+// For a range that is already unmapped and must not be unmapped again.
+void wibo_heap_unrecordViewRange(void *baseAddress) {
+	pthread_mutex_lock(&g_mappingsMutex);
 	eraseGuestMappingLocked((uintptr_t)baseAddress);
 	pthread_mutex_unlock(&g_mappingsMutex);
 }
@@ -1632,15 +1653,14 @@ static bool parseHexUintptr(const char **p, const char *end, uintptr_t *out) {
 	return true;
 }
 
-// Maps the lower 2GB of memory to prevent libc from allocating there.
-// 32-bit Windows only reserves the lowest 2GB for a process, and some programs rely on heap allocations landing there.
+// Records the host mappings below kTwoGB so guest placement avoids them where it can. Mappings that appear later are
+// found when a guest mapping clashes with them (see mapFreeRangeLocked).
 // Between reading /proc/self/maps and reserving, we must not allocate, as that could modify the mappings.
-static size_t blockLower2GB(MEMORY_BASIC_INFORMATION mappings[MAX_NUM_MAPPINGS]) {
+static size_t recordHostMappings(MEMORY_BASIC_INFORMATION mappings[MAX_NUM_MAPPINGS]) {
 	char buffer[MAPS_BUFFER_SIZE];
 	size_t len = readMaps(buffer);
 	const char *procLine = buffer;
 	const char *bufferEnd = buffer + len;
-	uintptr_t lastMapEnd = g_mmapMinAddr;
 	size_t numMappings = 0;
 	while (true) {
 		const char *newline = memchr(procLine, '\n', (size_t)(bufferEnd - procLine));
@@ -1682,7 +1702,6 @@ static size_t blockLower2GB(MEMORY_BASIC_INFORMATION mappings[MAX_NUM_MAPPINGS])
 				if (mapStart <= prevMapEnd) {
 					// Extend the previous mapping
 					prevMapping->RegionSize = mapEnd - prevMapStart;
-					lastMapEnd = mapEnd;
 					continue;
 				}
 			}
@@ -1696,12 +1715,7 @@ static size_t blockLower2GB(MEMORY_BASIC_INFORMATION mappings[MAX_NUM_MAPPINGS])
 				.Type = 0, // external
 			};
 		}
-
-		// The empty space we want to map out is now between lastMapEnd and mapStart
-		reserveGuestRange(lastMapEnd, mapStart);
-		lastMapEnd = mapEnd;
 	}
-	reserveGuestRange(lastMapEnd, kTwoGB);
 
 	return numMappings;
 }
@@ -1711,14 +1725,14 @@ static bool g_addressSpaceReserved = false;
 static void initializeHostHeap(void) {
 	if (!g_addressSpaceReserved) {
 		g_mmapMinAddr = readMmapMinAddr();
-		g_numInitialMappings = blockLower2GB(g_initialMappings);
+		g_numInitialMappings = recordHostMappings(g_initialMappings);
 		g_addressSpaceReserved = true;
 	}
 	pthread_once(&g_arenasMutexOnce, initArenasMutex);
 }
 
 #ifdef __GLIBC__
-// Reserve guest addresses and initialize the heap before shared-library constructors use malloc/free.
+// Record host mappings and initialize the heap before shared-library constructors use malloc/free.
 __attribute__((section(".preinit_array"), used)) static void (*const kHeapPreinit)(void) = initializeHostHeap;
 #endif
 #endif
@@ -1744,9 +1758,9 @@ __attribute__((used)) static void wibo_heap_constructor(void) {
 	const uintptr_t minAddr = g_mmapMinAddr;
 	if (minAddr < kLowMemoryStart) {
 		size_t len = (size_t)(kLowMemoryStart - minAddr);
-		void *ptr = mmap((void *)minAddr, len, PROT_READ,
-						 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-		if (ptr == MAP_FAILED) {
+		int err = 0;
+		void *ptr = mapExactAt(minAddr, len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0, &err);
+		if (ptr == NULL) {
 			LOG_ERR("heap: failed to allocate DOS area\n");
 		} else {
 			setVirtualAllocationName(ptr, len, "wibo DOS area");
