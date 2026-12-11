@@ -34,8 +34,37 @@ session `0014a9ba-0f5c-4dd0-baa7-6a898d529174`, which became too large to load.
    `docs/translation-fixes.md` records the related `testNestedRethrow` fix as done. The
    state-3 mapping question was not confirmed closed in the transcript I read.
 
+## Additional in-flight findings (02:08–03:37 UTC, 2026-12-04)
+
+The session has no `task_complete` summaries or subagent results in the event
+ranges I could read (sampled pages 60–1344). It compacted its context at 02:41 and
+03:37 (`session.compaction_summarized`), but the summary text is not in the event
+stream, so it can't be recovered through this API. The working findings below
+come from the agent's own messages in those ranges.
+
+- **Nested rethrow, RtlUnwindEx replay (03:01).** The first landing keeps the outer
+  `RtlUnwindEx` record live. A second `RtlUnwindEx` from the same stack depth
+  re-walks frame E, whose destructor has already run. The replay-skip rule does not
+  cover that path, so it does not fix the bug. The agent saved its diff for reference
+  and **reverted the code to `32240ad`**. Check whether the current branch (`45ac1d8`)
+  still contains the reverted change, and whether the diff was saved anywhere.
+- **Rethrow search reaches `testNestedRethrow` (02:08).** The walk reaches
+  `0x1400013eb` with `unwinding=0`, then unwinds through the frame. The working
+  tree at that point had uncommitted `dll/kernel32/errhandlingapi.c` edits.
+- **`ScopeIndex` (02:25).** Wine's `unwind_exception_handler` copies `ScopeIndex`
+  between dispatchers, but `virtual_unwind` zeroes it per frame. The agent was
+  checking which FH4 code path writes `ScopeIndex` through a pointer.
+- **Replay during the second walk (03:37).** The second walk runs E's UHANDLER with
+  `ptd78=-2`, the same as the first search. The agent was recording this in
+  `cxx-eh-notes.md`.
+
+These findings are about the `testNestedRethrow` / FH4 unwind path. Treat them as
+unverified until they are reproduced on the current branch.
+
 ## Open items to confirm first
 
+- Whether the reverted RtlUnwindEx change (commit `32240ad`) is absent from
+  `translate-to-c`, and whether the nested rethrow test still fails.
 - Items 2 and 3 above: check whether they are closed by `45ac1d8` and the
   `testNestedRethrow` fix, or still failing.
 - The macOS items in the list below, which need a CI run.
