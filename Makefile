@@ -429,10 +429,16 @@ fixtures: $(FIXTURE_OUTS)
 
 # Host-side test of guest placement next to host mappings the heap does not know about. It links the wibo objects
 # without main(), so it runs on the host and needs no guest toolchain.
+HEAP_CLASH_OBJ := $(TEST_BIN_DIR)/heap_clash_host.o
 HEAP_CLASH_BIN := $(TEST_BIN_DIR)/heap_clash_host
-$(HEAP_CLASH_BIN): test/heap_clash_host.c $(WIBO_OBJS) | $(TEST_BIN_DIR)
-	$(CC) $(WIBO_CFLAGS) $(WIBO_CSTD) -c test/heap_clash_host.c -o $@.o
-	$(CC) $(WIBO_LDFLAGS) -o $@ $@.o $(filter-out $(OBJ_DIR)/src/main.c.o,$(WIBO_OBJS)) $(WIBO_LIBS) \
+$(HEAP_CLASH_OBJ): test/heap_clash_host.c $(CFLAGS_STAMP) | $(TRAMP_STAMPS) $(GEN_DIR)/version_info.h $(TEST_BIN_DIR)
+	$(CC) $(WIBO_CFLAGS) $(WIBO_CSTD) -c $< -o $@
+-include $(HEAP_CLASH_OBJ:.o=.d)
+
+# The link needs the wibo objects without main() (main.c provides the globals this test stubs out), and
+# unresolved references are only in paths the heap tests never reach.
+$(HEAP_CLASH_BIN): $(HEAP_CLASH_OBJ) $(filter-out $(OBJ_DIR)/src/main.c.o,$(WIBO_OBJS))
+	$(CC) $(WIBO_LDFLAGS) -o $@ $(HEAP_CLASH_OBJ) $(filter-out $(OBJ_DIR)/src/main.c.o,$(WIBO_OBJS)) $(WIBO_LIBS) \
 		-Wl,--unresolved-symbols=ignore-all
 
 # TEST_RUNNER wraps each fixture run. Set TEST_RUNNER=qemu-i386 to run a native i686 build on an x86_64 host.
