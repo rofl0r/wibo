@@ -61,6 +61,17 @@ come from the agent's own messages in those ranges.
 These findings are about the `testNestedRethrow` / FH4 unwind path. Treat them as
 unverified until they are reproduced on the current branch.
 
+## Done since the handover was written
+
+- **Guest address space (commit `4d853f0`).** The 127 TiB PROT_NONE gap reservation is gone. Guest
+  placement uses `MAP_FIXED_NOREPLACE` and retries on clashes, so a 20 GiB `RLIMIT_AS` works. Verified:
+  `make test` (174 fixtures, wibo32) and `make wibo64.test` (88, wibo64) pass uncapped, under a 20 GiB
+  cap, and under a 4 GiB cap. Released ranges are unmapped instead of left as placeholders. The change
+  applies to 32-bit guests too. Not tested: overcommit-disabled systems, and the clash-retry path
+  (no fixture forces a host clash).
+- **Baseline.** Before the change, `origin/translate-to-c` at `be88b23` passed both suites, so the
+  interrupted session left no half-applied work in the committed tree.
+
 ## Open items to confirm first
 
 - Commit `32240ad`, which the agent reverted to, is **not present in this clone**. Check
