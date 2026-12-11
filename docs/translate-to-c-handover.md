@@ -3,18 +3,42 @@
 Written for a new session that continues the work. It replaces the context of
 session `0014a9ba-0f5c-4dd0-baa7-6a898d529174`, which became too large to load.
 
-## Source-of-truth gap
+## Where the old session's content came from
 
-The old session's agent summaries were **not available** to the session that wrote
-this document. The old session's state is not on disk, and no background agents
-were visible. The sections below come from the branch itself (`git log`,
-`docs/translation-fixes.md`, `docs/unwinding.md`, `AGENTS.md`, and TODO/"not
-verified" markers in the source).
+- Old task `0014a9ba-0f5c-4dd0-baa7-6a898d529174` has one session,
+  `4e7027d6-92f8-4df4-94a3-9b4eea378c63` (title "C translation rewrite"). Its
+  events were read through the GitHub Copilot session-events API.
+- The session has 26,893 events in the paged view (58,822 in its event file). Most of that is
+  tool output, which is why the UI could not load it.
+- The last ~140 events (2026-12-04 04:17–04:40 UTC) are mid-debugging. They contain
+  no `task_complete` summary. The session ended mid-investigation, and the last assistant
+  message at 04:38 is empty.
+- The session kept a running research log, `cxx-eh-notes.md`, in its session folder.
+  It is **not in the repo**. Its findings are summarised below.
 
-Anything the old session decided but did not commit is **not captured here**.
-Before relying on this document for planning, paste the last few agent summaries
-(or the open-items list) into the new session, and fold them into the
-"Open items" section below.
+## Last in-flight work (from the final turns)
+
+1. **macOS trampoline link errors** (Round 51, 04:19): Mach-O treats names starting
+   with `L` as local labels, so `call LookupPrivilegeValueA` is undefined. Bare `call Name`
+   also lacks the `_` prefix that `SYMBOL_NAME` (`src/macros.h:47`) adds. Fix: route C
+   symbol references in `tools/gentramp.c` through `SYMBOL_NAME`. This is what
+   `45ac1d8` commits. Verify with the macOS CI jobs.
+2. **`_stat64` layout** (04:34): `MsStat`/`fillMsStat` wrote 32-bit `atime`/`mtime`, while the
+   test read `st.st_atime` as 64-bit. The layout question was still open when the session
+   stopped. `45ac1d8` ("PE32 `_stat64` layout") appears to resolve it. Confirm against
+   `test/test_msvcrt_fdio.c` and CI.
+3. **Nested C++ rethrow state** (Round 43, 03:58): gdb probe for the FH4 wrapper
+   (`0x140003520`). Throw #1 used state 2. The rethrow search used `ptd+0x78 = 3`, so the
+   unwind target was `13eb`. Wine's target was `13fb`. The open question was whether Wine's
+   `ptd+0x78` differs at the search, because a helper (`0x140005be0`) writes `-2` after it.
+   `docs/translation-fixes.md` records the related `testNestedRethrow` fix as done. The
+   state-3 mapping question was not confirmed closed in the transcript I read.
+
+## Open items to confirm first
+
+- Items 2 and 3 above: check whether they are closed by `45ac1d8` and the
+  `testNestedRethrow` fix, or still failing.
+- The macOS items in the list below, which need a CI run.
 
 ## Current state of the branch
 
@@ -79,8 +103,9 @@ Always run a new fixture under `wine` first to establish expected behaviour:
 
 ## Planned steps
 
-1. Paste the old session's last agent summaries into the new session and reconcile
-   them with this document. Add any open items they name.
+1. Confirm the open items above (`_stat64` layout and the nested rethrow state
+   question) against the current branch. Read the old session's events
+   (`4e7027d6-92f8-4df4-94a3-9b4eea378c63`) only for specific gaps, not in full.
 2. Run `make test` and `make wibo64.test` on Linux to confirm the branch is green.
 3. Get the macOS CI jobs to pass. Start from the five unverified items above.
    Each fix needs a CI run, not local reasoning.
