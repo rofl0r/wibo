@@ -427,8 +427,17 @@ check-mingw:
 
 fixtures: $(FIXTURE_OUTS)
 
+# Host-side test of guest placement next to host mappings the heap does not know about. It links the wibo objects
+# without main(), so it runs on the host and needs no guest toolchain.
+HEAP_CLASH_BIN := $(TEST_BIN_DIR)/heap_clash_host
+$(HEAP_CLASH_BIN): test/heap_clash_host.c $(WIBO_OBJS) | $(TEST_BIN_DIR)
+	$(CC) $(WIBO_CFLAGS) $(WIBO_CSTD) -c test/heap_clash_host.c -o $@.o
+	$(CC) $(WIBO_LDFLAGS) -o $@ $@.o $(filter-out $(OBJ_DIR)/src/main.c.o,$(WIBO_OBJS)) $(WIBO_LIBS) \
+		-Wl,--unresolved-symbols=ignore-all
+
 # TEST_RUNNER wraps each fixture run. Set TEST_RUNNER=qemu-i386 to run a native i686 build on an x86_64 host.
-test: $(WIBO) $(TEST_OUTS)
+test: $(WIBO) $(TEST_OUTS) $(HEAP_CLASH_BIN)
+	@$(HEAP_CLASH_BIN) || { echo "error: heap clash test failed" >&2; exit 1; }
 	@fail=0; \
 	for t in $(TEST_SELECTED); do \
 		echo "[ RUN  ] wibo.$$t"; \

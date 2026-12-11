@@ -67,8 +67,8 @@ unverified until they are reproduced on the current branch.
   placement uses `MAP_FIXED_NOREPLACE` and retries on clashes, so a 20 GiB `RLIMIT_AS` works. Verified:
   `make test` (174 fixtures, wibo32) and `make wibo64.test` (88, wibo64) pass uncapped, under a 20 GiB
   cap, and under a 4 GiB cap. Released ranges are unmapped instead of left as placeholders. The change
-  applies to 32-bit guests too. Not tested: overcommit-disabled systems, and the clash-retry path
-  (no fixture forces a host clash).
+  applies to 32-bit guests too. Not tested: overcommit-disabled systems. The clash-retry path is covered by
+  `test/heap_clash_host.c` (run by `make test`); it fails if placement attempts are capped at one.
 - **Baseline.** Before the change, `origin/translate-to-c` at `be88b23` passed both suites, so the
   interrupted session left no half-applied work in the committed tree.
 
