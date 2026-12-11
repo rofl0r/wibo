@@ -1,0 +1,164 @@
+# Handover: C translation of wibo (`translate-to-c`)
+
+Written for a new session that continues the work. It replaces the context of
+session `0014a9ba-0f5c-4dd0-baa7-6a898d529174`, which became too large to load.
+
+## Where the old session's content came from
+
+- Old task `0014a9ba-0f5c-4dd0-baa7-6a898d529174` has one session,
+  `4e7027d6-92f8-4df4-94a3-9b4eea378c63` (title "C translation rewrite"). Its
+  events were read through the GitHub Copilot session-events API.
+- The session has 26,893 events in the paged view (58,822 in its event file). Most of that is
+  tool output, which is why the UI could not load it.
+- The last ~140 events (2026-12-04 04:17–04:40 UTC) are mid-debugging. They contain
+  no `task_complete` summary. The session ended mid-investigation, and the last assistant
+  message at 04:38 is empty.
+- The session kept a running research log, `cxx-eh-notes.md`, in its session folder.
+  It is **not in the repo**. Its findings are summarised below.
+
+## Last in-flight work (from the final turns)
+
+1. **macOS trampoline link errors** (Round 51, 04:19): Mach-O treats names starting
+   with `L` as local labels, so `call LookupPrivilegeValueA` is undefined. Bare `call Name`
+   also lacks the `_` prefix that `SYMBOL_NAME` (`src/macros.h:47`) adds. Fix: route C
+   symbol references in `tools/gentramp.c` through `SYMBOL_NAME`. This is what
+   `45ac1d8` commits. Verify with the macOS CI jobs.
+2. **`_stat64` layout** (04:34): `MsStat`/`fillMsStat` wrote 32-bit `atime`/`mtime`, while the
+   test read `st.st_atime` as 64-bit. The layout question was still open when the session
+   stopped. `45ac1d8` ("PE32 `_stat64` layout") appears to resolve it. Confirm against
+   `test/test_msvcrt_fdio.c` and CI.
+3. **Nested C++ rethrow state** (Round 43, 03:58): gdb probe for the FH4 wrapper
+   (`0x140003520`). Throw #1 used state 2. The rethrow search used `ptd+0x78 = 3`, so the
+   unwind target was `13eb`. Wine's target was `13fb`. The open question was whether Wine's
+   `ptd+0x78` differs at the search, because a helper (`0x140005be0`) writes `-2` after it.
+   `docs/translation-fixes.md` records the related `testNestedRethrow` fix as done. The
+   state-3 mapping question was not confirmed closed in the transcript I read.
+
+## Additional in-flight findings (02:08–03:37 UTC, 2026-12-04)
+
+The session has no `task_complete` summaries or subagent results in the event
+ranges I could read (sampled pages 60–1344). It compacted its context at 02:41 and
+03:37 (`session.compaction_summarized`), but the summary text is not in the event
+stream, so it can't be recovered through this API. The working findings below
+come from the agent's own messages in those ranges.
+
+- **Nested rethrow, RtlUnwindEx replay (03:01).** The first landing keeps the outer
+  `RtlUnwindEx` record live. A second `RtlUnwindEx` from the same stack depth
+  re-walks frame E, whose destructor has already run. The replay-skip rule does not
+  cover that path, so it does not fix the bug. The agent saved its diff for reference
+  and **reverted the code to `32240ad`**. Check whether the current branch (`45ac1d8`)
+  still contains the reverted change, and whether the diff was saved anywhere.
+- **Rethrow search reaches `testNestedRethrow` (02:08).** The walk reaches
+  `0x1400013eb` with `unwinding=0`, then unwinds through the frame. The working
+  tree at that point had uncommitted `dll/kernel32/errhandlingapi.c` edits.
+- **`ScopeIndex` (02:25).** Wine's `unwind_exception_handler` copies `ScopeIndex`
+  between dispatchers, but `virtual_unwind` zeroes it per frame. The agent was
+  checking which FH4 code path writes `ScopeIndex` through a pointer.
+- **Replay during the second walk (03:37).** The second walk runs E's UHANDLER with
+  `ptd78=-2`, the same as the first search. The agent was recording this in
+  `cxx-eh-notes.md`.
+
+These findings are about the `testNestedRethrow` / FH4 unwind path. Treat them as
+unverified until they are reproduced on the current branch.
+
+## Done since the handover was written
+
+- **Guest address space (commit `4d853f0`).** The 127 TiB PROT_NONE gap reservation is gone. Guest
+  placement uses `MAP_FIXED_NOREPLACE` and retries on clashes, so a 20 GiB `RLIMIT_AS` works. Verified:
+  `make test` (174 fixtures, wibo32) and `make wibo64.test` (88, wibo64) pass uncapped, under a 20 GiB
+  cap, and under a 4 GiB cap. Released ranges are unmapped instead of left as placeholders. The change
+  applies to 32-bit guests too. Not tested: overcommit-disabled systems. The clash-retry path is covered by
+  `test/heap_clash_host.c` (run by `make test`); it fails if placement attempts are capped at one.
+- **Baseline.** Before the change, `origin/translate-to-c` at `be88b23` passed both suites, so the
+  interrupted session left no half-applied work in the committed tree.
+
+## Open items to confirm first
+
+- Commit `32240ad`, which the agent reverted to, is **not present in this clone**. Check
+  `git fetch --all` and the remote branches for it. If it is missing, the agent's
+  pre-revert diff was not saved anywhere the handover can reach.
+- Whether the nested rethrow test still fails on the current branch (`45ac1d8`).
+- Items 2 and 3 above: check whether they are closed by `45ac1d8` and the
+  `testNestedRethrow` fix, or still failing.
+- The macOS items in the list below, which need a CI run.
+
+## Current state of the branch
+
+- Branch: `translate-to-c` (tracks `origin/translate-to-c`).
+- Last commit at handover: `45ac1d8` "Fix macOS link errors and PE32 _stat64 layout" (2026-12-04).
+- Working tree was clean and in sync with origin before this document was added.
+- The translation is the C port of the loader, shims (`dll/`), and tools (`tools/gentramp.c`).
+
+## Verified bugs fixed during the translation
+
+All entries are in `docs/translation-fixes.md`. Read that file before changing any
+area it covers. The most recent fixes concern:
+
+- macOS build and link: `ldt_entry` typedef (`src/setup_darwin.c`), `_XOPEN_SOURCE`
+  for `ucontext.h` (`dll/kernel32/errhandlingapi.c`), `kernel32_unwindBelow` for
+  the non-Linux branch, and `__USER_LABEL_PREFIX__` for stub thunks
+  (`src/modules.c`). Mach-O call targets in `tools/gentramp.c` go through `SYMBOL_NAME()`.
+- PE32 `_stat64` layout: `MS_STAT64_SIZE_OFF` is 24 for both guest widths.
+- Exception handling (Win64): `UHANDLER` establisher tracking in
+  `kernel32_unwindTo`, `ControlPc` passed as `frame.rip`, and the consolidate
+  callback's resume RIP.
+
+## Known unverified items (need a macOS run)
+
+These are marked "Not verified" in `docs/translation-fixes.md`. The sandbox has no macOS SDK.
+
+1. `src/setup_darwin.c`: `typedef union ldt_entry ldt_entry;`
+2. `dll/kernel32/errhandlingapi.c`: `_XOPEN_SOURCE` on `__APPLE__`.
+3. `dll/kernel32/errhandlingapi.c`: `kernel32_unwindBelow` fail-fast stub on non-Linux.
+4. `src/modules.c`: `STUB_THUNK_ASM_NAME` prefixes `__USER_LABEL_PREFIX__`.
+5. `tools/gentramp.c`: `SYMBOL_NAME()` call targets. Only checked by assembling the
+   output with `clang -target x86_64-apple-macos` and inspecting `llvm-nm`.
+
+CI jobs `macos-*` in `.github/workflows/ci.yml` are the only real check for these.
+
+## Known TODOs in the source (not yet addressed)
+
+- `src/loader.c:916`: delay loading is not implemented (`__delayLoadHelper2`).
+- `dll/kernel32/fileapi.c`: share-mode verification (line ~1241) and access checks
+  (lines ~1721, 1749, 1771, 1836, 2012).
+- `dll/kernel32/winbase.c:1551`: `lstrcmp`/`lstrcmpi` do not use Windows locale ordering.
+- `dll/kernel32/libloaderapi.c:308`: `dwFlags` for `LoadLibrary*` is not handled.
+- `dll/kernel32/processthreadsapi.c`: abandoned-mutex handling (line ~127), current
+  thread handle behaviour (~466, ~531), access rights passed as `0 /* TODO */`
+  (~550, ~703, ~705), and `lpStartupInfo` for `CreateProcess` (~732).
+- `dll/ntdll.c:601`: `NtQueryInformationFile` info classes are unsupported.
+- `dll/rpcrt4.h:34`: `#ifndef __x86_64__ // TODO`.
+
+## Build and test commands (from `AGENTS.md`)
+
+- `make` builds `./wibo32`, and `./wibo64` when `CC` targets x86_64.
+- `make DEBUG=1` for a `-O0 -g3` build.
+- `make test` runs the fixtures (needs `i686-w64-mingw32-gcc` and `i686-w64-mingw32-windres`).
+- `make test TEST=wibo.<name>` runs one fixture.
+- `make wibo64.test` runs the Win64 fixtures.
+- `test/msvc/run.sh MSVC_DIR ./wibo32 build/wibo32-x86_64/generated` runs the MS toolchain tests.
+- Do not pass `GUEST64=1` on the command line. Use `make wibo64` or `make wibo64.test`.
+- Native 32-bit build: `CC="gcc -m32" HOSTCC=gcc make`.
+
+Always run a new fixture under `wine` first to establish expected behaviour:
+`WINEDEBUG=-all wine build/wibo32/test/test_<feature>.exe`.
+
+## Planned steps
+
+1. Confirm the open items above (`_stat64` layout and the nested rethrow state
+   question) against the current branch. Read the old session's events
+   (`4e7027d6-92f8-4df4-94a3-9b4eea378c63`) only for specific gaps, not in full.
+2. Run `make test` and `make wibo64.test` on Linux to confirm the branch is green.
+3. Get the macOS CI jobs to pass. Start from the five unverified items above.
+   Each fix needs a CI run, not local reasoning.
+4. Work through the source TODOs, prioritised by which ones guest binaries hit.
+   Add a fixture under `test/` for each behaviour change, and an entry in
+   `docs/translation-fixes.md` when fixing a bug outside the translation's scope.
+5. Once CI is green, open the PR against `main` and follow
+   `.github/PULL_REQUEST_TEMPLATE.md` if it exists.
+
+## Conventions to keep
+
+- Tabs, lines under 120 columns, and the naming rules in `AGENTS.md`.
+- Only comment code that needs clarification.
+- Test fixtures must self-assert through `test_assert.h`.
