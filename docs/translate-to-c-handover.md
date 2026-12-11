@@ -63,8 +63,10 @@ unverified until they are reproduced on the current branch.
 
 ## Open items to confirm first
 
-- Whether the reverted RtlUnwindEx change (commit `32240ad`) is absent from
-  `translate-to-c`, and whether the nested rethrow test still fails.
+- Commit `32240ad`, which the agent reverted to, is **not present in this clone**. Check
+  `git fetch --all` and the remote branches for it. If it is missing, the agent's
+  pre-revert diff was not saved anywhere the handover can reach.
+- Whether the nested rethrow test still fails on the current branch (`45ac1d8`).
 - Items 2 and 3 above: check whether they are closed by `45ac1d8` and the
   `testNestedRethrow` fix, or still failing.
 - The macOS items in the list below, which need a CI run.
